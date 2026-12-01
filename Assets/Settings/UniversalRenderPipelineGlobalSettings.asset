@@ -136,8 +136,8 @@ MonoBehaviour:
       data:
         m_Version: 0
         m_Generators:
-        - rid: 325595433490186447
         - rid: 325595433490186448
+        - rid: 325595433490186447
         m_GeometryVersion: 0
     - rid: 325595433490186437
       type: {class: MipGenRenderPipelineRuntimeResources, ns: UnityEngine.Rendering, asm: Unity.RenderPipelines.Universal.Runtime}
