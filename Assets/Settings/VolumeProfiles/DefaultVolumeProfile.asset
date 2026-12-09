@@ -105,6 +105,9 @@ MonoBehaviour:
   m_SpatialFilter:
     m_OverrideState: 1
     m_Value: 0
+  m_DepthSampling:
+    m_OverrideState: 0
+    m_Value: 0
   m_TemporalFilter:
     m_OverrideState: 1
     m_Value: 0
@@ -457,6 +460,7 @@ MonoBehaviour:
   - {fileID: -7750755424749557576}
   - {fileID: -5139089513906902183}
   - {fileID: -7795239871014533528}
+  - {fileID: 7782756617623627391}
 --- !u!114 &853819529557874667
 MonoBehaviour:
   m_ObjectHideFlags: 3
@@ -885,6 +889,26 @@ MonoBehaviour:
   scale:
     m_OverrideState: 1
     m_Value: 1
+--- !u!114 &7782756617623627391
+MonoBehaviour:
+  m_ObjectHideFlags: 3
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f276daaa6a4bdbd48a00b0d6aad77bce, type: 3}
+  m_Name: ExposureVolume
+  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Runtime::UnityEngine.Rendering.Universal.ExposureVolume
+  active: 1
+  mode:
+    m_OverrideState: 1
+    m_Value: 0
+  fixedExposure:
+    m_OverrideState: 1
+    m_Value: -1.6514962
+  m_Version: 1
 --- !u!114 &9001657382290151224
 MonoBehaviour:
   m_ObjectHideFlags: 3

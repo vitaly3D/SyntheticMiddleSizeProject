@@ -12,7 +12,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  version: 11
+  version: 12
 --- !u!21 &2100000
 Material:
   serializedVersion: 8
@@ -76,6 +76,7 @@ Material:
     - _ColorThickness: 1
     - _Cull: 2
     - _DstBlend: 10
+    - _DstBlendAlpha: 10
     - _EdgeColorStrength: 1
     - _EdgeFade: 0.588
     - _Float: -1.6
@@ -93,7 +94,10 @@ Material:
     - _ReceiveShadows: 0
     - _RefractionDepth: 1
     - _RefractionIntensity: 0.09
+    - _ScreenSpaceReflections: 1
+    - _ScreenSpaceReflectionsContributeTransparent: 1
     - _SrcBlend: 5
+    - _SrcBlendAlpha: 1
     - _Surface: 1
     - _ThicknessPower: 1
     - _WorkflowMode: 1

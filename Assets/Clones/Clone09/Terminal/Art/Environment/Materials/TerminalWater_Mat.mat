@@ -12,7 +12,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  version: 11
+  version: 12
 --- !u!21 &2100000
 Material:
   serializedVersion: 8
@@ -147,6 +147,8 @@ Material:
     - _ReceiveShadows: 1
     - _RefractionDepth: -3.09
     - _RefractionIntensity: 0.07
+    - _ScreenSpaceReflections: 1
+    - _ScreenSpaceReflectionsContributeTransparent: 1
     - _Smoothness: 0.908
     - _SmoothnessTextureChannel: 0
     - _SpecularHighlights: 1

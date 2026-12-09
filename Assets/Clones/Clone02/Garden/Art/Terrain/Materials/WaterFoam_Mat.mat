@@ -12,7 +12,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d0353a89b1f911e48b9e16bdc9f2e058, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
-  version: 11
+  version: 12
 --- !u!21 &2100000
 Material:
   serializedVersion: 8
@@ -112,6 +112,8 @@ Material:
     - _DstBlend: 10
     - _DstBlendAlpha: 10
     - _EmissionEnabled: 0
+    - _EmissionIntensity: 1
+    - _EmissionIntensityUnit: 0
     - _FlipbookBlending: 1
     - _FlipbookMode: 0
     - _GlossMapScale: 1
@@ -131,6 +133,7 @@ Material:
     - _OcclusionStrength: 1
     - _Parallax: 0.02
     - _QueueOffset: 18
+    - _ReceiveFog: 0
     - _ReceiveShadows: 1
     - _SampleGI: 0
     - _Smoothness: 0.5
@@ -144,6 +147,7 @@ Material:
     - _SrcBlendAlpha: 1
     - _Surface: 1
     - _UVSec: 0
+    - _UseEmissionIntensity: 0
     - _ZWrite: 0
     - _overbright: 2
     m_Colors:
@@ -153,6 +157,7 @@ Material:
     - _Color: {r: 0.7264151, g: 0.6572327, b: 0, a: 1}
     - _ColorAddSubDiff: {r: 0, g: 0, b: 0, a: 0}
     - _EmissionColor: {r: 0, g: 0, b: 0, a: 1}
+    - _EmissionColorLDR: {r: 1, g: 1, b: 1, a: 1}
     - _SoftParticleFadeParams: {r: 0, g: 0, b: 0, a: 0}
     - _SpecColor: {r: 1, g: 1, b: 1, a: 1}
     - _colorTint: {r: 1, g: 0.11492197, b: 0, a: 1}
