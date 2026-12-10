@@ -81,6 +81,7 @@ MonoBehaviour:
       - rid: 325595433490186446
       - rid: 8337334336920485890
       - rid: 8261347943707049984
+      - rid: 8261347985581670400
     m_RuntimeSettings:
       m_List: []
   m_AssetVersion: 18
@@ -281,6 +282,7 @@ MonoBehaviour:
         m_HdrDebugViewPS: {fileID: 4800000, guid: 573620ae32aec764abd4d728906d2587, type: 3}
         m_ProbeVolumeSamplingDebugComputeShader: {fileID: 7200000, guid: 53626a513ea68ce47b59dc1299fe3959, type: 3}
         m_BatchingTypeDebugPS: {fileID: 4800000, guid: b7ae02663a8f4b48b2b31fc48f7acfbe, type: 3}
+        m_ExposureDebugViewPS: {fileID: 4800000, guid: 0926e10f4cb64f64b169a6ec344cd946, type: 3}
     - rid: 5745923602207997957
       type: {class: UniversalRenderPipelineEditorMaterials, ns: UnityEngine.Rendering.Universal, asm: Unity.RenderPipelines.Universal.Runtime}
       data:
@@ -556,6 +558,11 @@ MonoBehaviour:
         m_SkyBoxMesh: {fileID: 4300000, guid: 0529e6c5f6dea8c4a8c2835ed7de57cb, type: 2}
         m_SixFaceSkyBoxMesh: {fileID: 4300000, guid: a80925ceebd011741b42509226cefc74, type: 2}
         m_SolidColorShader: {fileID: 4800000, guid: 3765a7ac691541038de4d587b94ae768, type: 3}
+    - rid: 8261347985581670400
+      type: {class: UniversalRenderPipelineAutomaticExposureResources, ns: UnityEngine.Rendering.Universal, asm: Unity.RenderPipelines.Universal.Runtime}
+      data:
+        m_AutomaticExposureCS: {fileID: 7200000, guid: b73733ce66334399976084c4104ea6bb, type: 3}
+        m_AutomaticExposurePS: {fileID: 4800000, guid: 0ea79c94023645718b80d5d0ebd97ddf, type: 3}
     - rid: 8337334336920485890
       type: {class: URPLightFalloffSettings, ns: UnityEngine.Rendering.Universal, asm: Unity.RenderPipelines.Universal.Runtime}
       data:
