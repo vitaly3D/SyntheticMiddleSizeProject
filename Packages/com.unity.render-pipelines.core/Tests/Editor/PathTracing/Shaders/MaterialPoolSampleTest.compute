@@ -1,0 +1,33 @@
+#pragma kernel SampleMaterial
+
+#include "Packages/com.unity.render-pipelines.core/Runtime/PathTracing/MaterialPool/MaterialPool.hlsl"
+
+StructuredBuffer<MaterialPool::MaterialEntry> g_MaterialList;
+Texture2DArray<float4> g_AlbedoTextures;
+SamplerState sampler_g_AlbedoTextures;
+Texture2DArray<float4> g_EmissionTextures;
+SamplerState sampler_g_EmissionTextures;
+Texture2DArray<float4> g_TransmissionTextures;
+SamplerState sampler_g_TransmissionTextures;
+float g_AtlasTexelSize;
+uint g_MaterialIndex;
+uint g_UVCount;
+StructuredBuffer<float2> g_UVs;
+RWStructuredBuffer<float4> g_Albedo;
+RWStructuredBuffer<float4> g_Emission;
+RWStructuredBuffer<float4> g_Transmission;
+
+[numthreads(64, 1, 1)]
+void SampleMaterial(uint index : SV_DispatchThreadID)
+{
+    if (index >= g_UVCount)
+        return;
+
+    const MaterialPool::MaterialEntry matEntry = g_MaterialList[g_MaterialIndex];
+    const float2 uv = g_UVs[index];
+
+    const float4 albedo = MaterialPool::LoadAlbedo(matEntry, g_AlbedoTextures, sampler_g_AlbedoTextures, g_AtlasTexelSize, uv, uv);
+    g_Albedo[index] = albedo;
+    g_Emission[index] = float4(MaterialPool::LoadEmission(matEntry, g_EmissionTextures, sampler_g_EmissionTextures, g_AtlasTexelSize, uv, uv), 1.0f);
+    g_Transmission[index] = float4(MaterialPool::LoadTransmission(matEntry, albedo, g_TransmissionTextures, sampler_g_TransmissionTextures, g_AtlasTexelSize, uv), 1.0f);
+}

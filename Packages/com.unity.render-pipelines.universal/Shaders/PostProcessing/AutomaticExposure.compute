@@ -1,0 +1,198 @@
+// Measures the average luminance with the Average and Center Weighted metering modes, on a grid with the aspect ratio
+// of the source.
+
+// The intermediate textures are written as RG16F, which GLES and WebGPU cannot store to. Those APIs measure with AutomaticExposure.shader.
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2 glcore
+
+#pragma kernel KPrePass
+#pragma kernel KReduction           MAIN_REDUCTION=KReduction
+#pragma kernel KReductionEvaluate   MAIN_REDUCTION=KReductionEvaluate EVALUATE
+#pragma kernel KReductionEvaluateDebug  MAIN_REDUCTION=KReductionEvaluateDebug EVALUATE OUTPUT_DEBUG_DATA
+
+#pragma multi_compile_local _ DISABLE_TEXTURE2D_X_ARRAY
+
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/TextureXR.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/AutomaticExposureCommon.hlsl"
+
+#define REDUCTION_GROUP_SIZE 16
+#define REDUCTION_TOTAL_THREADS 256
+// Each thread of a reduction group reduces 2x2 texels.
+#define REDUCTION_TILE_SIZE (REDUCTION_GROUP_SIZE * 2u)
+
+TEXTURE2D_X(_SourceTexture);
+// Exposure the source was rendered with, as (multiplier, 1 / multiplier).
+TYPED_TEXTURE2D(float2, _ExposureTexture);
+TEXTURE2D(_InputTexture);
+RW_TEXTURE2D(float2, _OutputTexture);
+#ifdef OUTPUT_DEBUG_DATA
+// (current EV100, measured EV100, target EV100, 1) for the exposure debug views.
+RW_TEXTURE2D(float4, _DebugDataTexture);
+#endif
+
+CBUFFER_START(cb)
+float4 _SourceParams;       // xy: UV scale of the source, zw: largest UV to sample with bilinear filtering
+float4 _ExposureParams;     // x: compensation, y: limit min, z: limit max, w: lens imperfection exposure scale
+float4 _AdaptationParams;   // x: speed dark to light, y: speed light to dark, z: delta time, w: 1 to adapt progressively
+float4 _MeteringParams;     // x: meter calibration constant, y: slice count of the source, z: metering mode, w: 1 for gamma-encoded camera color
+float4 _GridParams;         // xy: size of the sample grid, zw: 1 / size
+CBUFFER_END
+
+#define ParamExposureCompensation       _ExposureParams.x
+#define ParamExposureLimitMin           _ExposureParams.y
+#define ParamExposureLimitMax           _ExposureParams.z
+#define LensImperfectionExposureScale   _ExposureParams.w
+#define ParamSpeedDarkToLight           _AdaptationParams.x
+#define ParamSpeedLightToDark           _AdaptationParams.y
+#define ParamDeltaTime                  _AdaptationParams.z
+#define ParamAdaptProgressively         (_AdaptationParams.w > 0.0)
+#define MeterCalibrationConstant        _MeteringParams.x
+#define SourceSliceCount                ((uint)_MeteringParams.y)
+#define ParamMeteringMode               ((uint)_MeteringParams.z)
+#define IsGammaEncoded                  (_MeteringParams.w > 0.0)
+#define GridSize                        ((uint2)_GridParams.xy)
+
+float2 LoadExposure()
+{
+    return LOAD_TEXTURE2D(_ExposureTexture, int2(0, 0)).xy;
+}
+
+//
+// Average luminance pre-pass
+// Transforms the input to log luminance on the sample grid
+//
+[numthreads(8, 8, 1)]
+void KPrePass(uint2 dispatchThreadId : SV_DispatchThreadID)
+{
+    if (any(dispatchThreadId >= GridSize))
+        return;
+
+    // Samples the slices of a texture array source, such as both eyes of XR single-pass instanced, in a checkerboard.
+    UNITY_XR_ASSIGN_VIEW_INDEX((dispatchThreadId.x + dispatchThreadId.y) % SourceSliceCount);
+
+    float2 uv = min((dispatchThreadId + 0.5) * _GridParams.zw * _SourceParams.xy, _SourceParams.zw);
+    float3 color = SAMPLE_TEXTURE2D_X_LOD(_SourceTexture, sampler_LinearClamp, uv, 0.0).xyz;
+
+    // Measure the scene without the pre-exposure the source was rendered with.
+    float luminance = GetMeteredLuminance(color, LoadExposure().y, IsGammaEncoded);
+
+    // Leave out infinite and NaN samples, such as a division by zero in a shader, which would otherwise replace the
+    // measurement of the whole reduction group.
+    if (IsInf(luminance) || IsNaN(luminance))
+    {
+        _OutputTexture[dispatchThreadId] = float2(0.0, 0.0);
+        return;
+    }
+
+    float weight = WeightSample(dispatchThreadId, _GridParams.xy, ParamMeteringMode);
+
+    float logLuminance = ComputeMeteredEV100(luminance, MeterCalibrationConstant, LensImperfectionExposureScale, IsGammaEncoded);
+    _OutputTexture[dispatchThreadId] = float2(logLuminance, weight);
+}
+
+//
+// Average luminance 2nd & 3rd pass + Evaluation
+//   - 2nd: Reduction of the grid, one texel per 32x32 texels
+//   - 3rd: Reduction of the 2nd pass -> 1
+//
+groupshared float4 gs_luminances[REDUCTION_TOTAL_THREADS];
+groupshared float gs_weights[REDUCTION_TOTAL_THREADS];
+
+// Texels outside the input weigh nothing, so the grid does not have to fill the reduction groups.
+float2 LoadInput(uint2 texel, uint2 inputSize)
+{
+    float2 value = _InputTexture[min(texel, inputSize - 1u)].xy;
+    return all(texel < inputSize) ? value : float2(0.0, 0.0);
+}
+
+// This kernel runs twice, and as the final output, produces the average normalized luminance of the texture produced by
+// the pre-pass.
+//
+// Let's work through the math, but with a simplified example. Instead of a 2D texture, let's assume we have a 1D
+// texture. And instead of a 128 -> 4 -> 1 reduction, let's assume we have a 4 -> 2 -> 1 reduction.
+//
+// Say the input texture has the following four pixels: (a, A), (b, B), (c, C), (d, D). The first channel of each pixel
+// is the log luminance, and the second channel is the weight.
+//
+// The first pass combines two pixels per thread, and outputs the following two-pixel two-channel intermediate texture:
+// ((a*A + b*B) / (A + B), (A + B)), ((c*C + d*D) / (C + D), (C + D))
+// The second pass calculates exposure as follows:
+// ((a*A + b*B) / (A + B) * (A + B) + (c*C + d*D) / (C + D) * (C + D)) / (A + B + C + D)
+// which simplifies to:
+// (a*A + b*B + c*C + d*D) / (A + B + C + D)
+// which is the normalized weighted average of the log luminances. We can thus work with weights that don't have to sum
+// up to 1.
+//
+// Notice that (A + B) multiplied in the first pass is cancelled out in the second pass. This is done for two reasons:
+// It enables parallel reduction, and it keeps the values of the intermediate texture in a reasonable range to fit in
+// the fp16 data format. We spend a bit more ALU, but we avoid fp16 quantization artifacts.
+[numthreads(REDUCTION_GROUP_SIZE, REDUCTION_GROUP_SIZE, 1)]
+void MAIN_REDUCTION(uint2 groupId : SV_GroupID, uint2 groupThreadId : SV_GroupThreadID)
+{
+    uint threadIdx = groupThreadId.y * REDUCTION_GROUP_SIZE + groupThreadId.x;
+    uint2 sampleIdx = (groupId.xy * REDUCTION_GROUP_SIZE + groupThreadId.xy) * 2u;
+
+#ifdef EVALUATE
+    // The 2nd pass wrote one texel per 32x32 texels of the grid.
+    uint2 inputSize = (GridSize + REDUCTION_TILE_SIZE - 1u) / REDUCTION_TILE_SIZE;
+#else
+    uint2 inputSize = GridSize;
+#endif
+
+    // Store 4 pixels & their weights in the lds
+    float2 p1 = LoadInput(sampleIdx + uint2(0u, 0u), inputSize);
+    float2 p2 = LoadInput(sampleIdx + uint2(1u, 0u), inputSize);
+    float2 p3 = LoadInput(sampleIdx + uint2(0u, 1u), inputSize);
+    float2 p4 = LoadInput(sampleIdx + uint2(1u, 1u), inputSize);
+
+    float4 smp = float4(p1.x, p2.x, p3.x, p4.x);
+    float4 weights = float4(p1.y, p2.y, p3.y, p4.y);
+
+    gs_luminances[threadIdx] = smp * weights;
+    gs_weights[threadIdx] = dot(weights, 1.0);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Parallel reduction of luminances & weights
+    UNITY_UNROLL
+    for (uint s = REDUCTION_TOTAL_THREADS / 2u; s > 0u; s >>= 1u)
+    {
+        if (threadIdx < s)
+        {
+            gs_luminances[threadIdx] += gs_luminances[threadIdx + s];
+            gs_weights[threadIdx] += gs_weights[threadIdx + s];
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Evaluate on group thread 0
+    if (threadIdx == 0u)
+    {
+        float avgLuminance = dot(gs_luminances[0], 0.25);
+
+        if (IsNaN(avgLuminance) || IsInf(avgLuminance))
+            avgLuminance = 1.0;
+
+        if (gs_weights[0] > 0.0)
+            avgLuminance /= (gs_weights[0] * 0.25);
+
+#ifdef EVALUATE
+        float currentEV100 = ConvertExposureToEV100(LoadExposure().x, LensImperfectionExposureScale);
+        avgLuminance = GetMeasuredEV100(avgLuminance, gs_weights[0], currentEV100, ParamExposureCompensation);
+        float ev100 = EvaluateAutomaticExposure(avgLuminance, currentEV100, ParamExposureCompensation,
+            ParamExposureLimitMin, ParamExposureLimitMax, ParamAdaptProgressively,
+            ParamSpeedDarkToLight, ParamSpeedLightToDark, ParamDeltaTime);
+        float exposure = ConvertEV100ToExposure(ev100, LensImperfectionExposureScale);
+        _OutputTexture[groupId.xy] = float2(exposure, rcp(exposure));
+#ifdef OUTPUT_DEBUG_DATA
+        _DebugDataTexture[uint2(0u, 0u)] = float4(currentEV100, avgLuminance, avgLuminance - ParamExposureCompensation, 1.0);
+#endif
+#else
+        // No evaluate - passthrough to next pass
+        _OutputTexture[groupId.xy] = float2(avgLuminance, gs_weights[0]);
+#endif
+    }
+}

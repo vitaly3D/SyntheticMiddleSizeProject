@@ -1,0 +1,565 @@
+#include "Packages/com.unity.render-pipelines.universal/Runtime/RendererFeatures/Fog/Shaders/VolumetricLightingCommon.hlsl"
+
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
+
+#pragma kernel LocalLightTaps
+
+#pragma multi_compile_local _ DISABLE_TEXTURE2D_X_ARRAY
+#pragma multi_compile_local SUPPORT_LOCAL_LIGHTS SUPPORT_LOCAL_LIGHTS_SHADOWS
+#pragma multi_compile _ _LIGHT_COOKIES
+
+CBUFFER_START(LocalLightTapsConstants)
+    float4   _LocalLightParams[MAX_VISIBLE_LIGHTS]; // per punctual light: x = intensity multiplier, y = shadow multiplier, z = 1 - y
+    uint     _LocalShadowTapStride; // taps per shadow sample (power of two, 0 disables shadows)
+    uint     _LocalCookieTapStride; // taps per cookie sample (power of two, 0 disables cookies)
+    float4   _LocalShadowMomentsParams; // x = shadow atlas width / height, yz = moments texel size in uv
+    float4   _LocalShadowSliceRects[MAX_VISIBLE_LIGHTS]; // per shadow slice: xy = atlas uv offset, z = uv width, w = 1 / far plane
+    float    _Anisotropy; // Cornette-Shanks asymmetry: 0 isotropic, >0 forward, <0 backward
+CBUFFER_END
+
+TEXTURE2D(_AdditionalShadowMoments);
+SAMPLER(sampler_AdditionalShadowMoments);
+SAMPLER(sampler_TrilinearClamp_Aniso16);
+
+#if defined(SUPPORT_LOCAL_LIGHTS_TAPS)
+RWStructuredBuffer<uint> _LocalTapsRW;
+
+#define LOCAL_TAP_MAX_THETA (HALF_PI - 0.004)
+#define LOCAL_TAP_MIN_ANGLE 0.1
+
+// Return the distance along the ray at angle theta from the perpendicular to the light, clamped to the column
+float LocalTapDistance(float theta, float tClosest, float D, float tNear, float tFar)
+{
+    return clamp(tClosest + tan(clamp(theta, -LOCAL_TAP_MAX_THETA, LOCAL_TAP_MAX_THETA)) * D, tNear, tFar);
+}
+
+// Return the angle per tap: _NumLocalTaps taps over the light's range (thetas.xy), at least the minimum angle, doubled per coarsening level
+float LocalTapDeltaTheta(float4 thetas, uint coarsening)
+{
+    return max((thetas.y - thetas.x) * rcp((float)_NumLocalTaps), LOCAL_TAP_MIN_ANGLE) * (float)(1u << coarsening);
+}
+
+// Return the first and last grid taps covering the light's range within the column (thetas.zw)
+uint2 LocalTapRange(float4 thetas, uint coarsening)
+{
+    float rcpDeltaTheta = rcp(LocalTapDeltaTheta(thetas, coarsening));
+    uint firstTap = (uint)max((thetas.z - thetas.x) * rcpDeltaTheta, 0);
+    // Step back slightly from the end so an end on a grid line adds no empty tap
+    uint lastTap = (uint)max((thetas.w - thetas.x) * rcpDeltaTheta - 1e-3, (float)firstTap);
+    return uint2(firstTap, lastTap);
+}
+
+// Describe the ray segment a shadow or cookie sample covers, as angles from the perpendicular and as distances along the ray
+struct LocalTapSpan
+{
+    float thetaStart;
+    float thetaEnd;
+    float tStart;
+    float tMiddle;
+    float tEnd;
+    float cosMiddle;
+    float width;
+};
+
+// Build the span between two angles, clamped to the light's range within the column
+LocalTapSpan LocalTapGroupSpan(float thetaStart, float thetaEnd, float slotThetaStart, float slotThetaEnd, float tClosest, float D, float tNear, float tFar, float columnWidthPerDist)
+{
+    LocalTapSpan span;
+    span.thetaStart = clamp(thetaStart, slotThetaStart, slotThetaEnd);
+    span.thetaEnd = clamp(thetaEnd, slotThetaStart, slotThetaEnd);
+    span.tStart = LocalTapDistance(span.thetaStart, tClosest, D, tNear, tFar);
+    span.tEnd = max(LocalTapDistance(span.thetaEnd, tClosest, D, tNear, tFar), span.tStart);
+    float sinMiddle;
+    sincos(0.5 * (span.thetaStart + span.thetaEnd), sinMiddle, span.cosMiddle);
+    span.tMiddle = clamp(tClosest + sinMiddle * rcp(span.cosMiddle) * D, span.tStart, span.tEnd);
+    span.width = columnWidthPerDist * span.tMiddle;
+    return span;
+}
+
+// Hold the ray in a light's shadow slice or cookie space
+struct LocalRayProjection
+{
+    float4 rayOrigin;
+    float4 rayDir;
+    float3 row0;
+    float3 row3;
+};
+
+LocalRayProjection ProjectLocalRay(float4x4 worldToProjection, float3 rayOriginWS, float3 rayDirWS)
+{
+    LocalRayProjection projection;
+    projection.rayOrigin = mul(worldToProjection, float4(rayOriginWS, 1));
+    projection.rayDir = mul(worldToProjection, float4(rayDirWS, 0));
+    projection.row0 = worldToProjection[0].xyz;
+    projection.row3 = worldToProjection[3].xyz;
+    return projection;
+}
+
+// Hold a ray segment projected to uv: the middle's w and uv, the line along the segment, and the column width in uv
+struct LocalProjectedTap
+{
+    float w;
+    float2 uv;
+    float2 along;
+    float widthUV;
+};
+
+LocalProjectedTap ProjectLocalTap(LocalRayProjection projection, float tapStart, float tapMiddle, float tapEnd, float width)
+{
+    float4 coord = projection.rayOrigin + tapMiddle * projection.rayDir;
+    float rcpW = rcp(max(coord.w, 1e-4));
+    LocalProjectedTap tap;
+    tap.w = coord.w;
+    tap.uv = coord.xy * rcpW;
+    // Center the line on the middle, where the inverse square falloff centers the weight
+    tap.along = (projection.rayDir.xy - tap.uv * projection.rayDir.w) * (rcpW * 2 * min(tapMiddle - tapStart, tapEnd - tapMiddle));
+    // Measure the width along u only
+    tap.widthUV = width * length(projection.row0 - tap.uv.x * projection.row3) * rcpW;
+    return tap;
+}
+
+// Hold a light's cookie atlas rect and the ray in cookie space
+struct LocalCookie
+{
+    bool enabled;
+    bool isSpot;
+    float4 rect; // xy = atlas uv scale, zw = offset
+    LocalRayProjection projection;
+};
+#endif
+
+#if defined(SUPPORT_LOCAL_LIGHTS_SHADOWS)
+// Hold a shadow slice's rect and the ray in its space
+struct LocalShadowSlice
+{
+    uint index;
+    float4 rect;
+    LocalRayProjection projection;
+};
+#endif
+
+// Gather the shadowed or cookied local lights each column's ray crosses and fetch their taps, ahead of the lighting kernel
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void LocalLightTaps(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+#if defined(SUPPORT_LOCAL_LIGHTS_TAPS)
+    uint2 columnCoord = dispatchThreadId.xy;
+    if (columnCoord.x >= (uint)_FogColumnGridSize.x || columnCoord.y >= (uint)_FogColumnGridSize.y)
+        return;
+
+    FogColumn column = LoadFogColumn(columnCoord);
+    float3 rayOriginWS = column.rayOriginWS;
+    float3 rayDirWS = column.rayDirWS;
+    float columnWidthPerDist = column.columnWidthPerDist;
+    float tNear = column.tNear;
+    float tFar = column.tFar;
+    uint tapColumnBase = LocalTapColumnBase(groupId.xy, groupThreadId.y * GROUP_SIZE + groupThreadId.x);
+
+    // Gather the lights to tap: the first _LocalTapMaxLights shadowed or cookied punctual lights whose range the column's ray crosses
+    uint numTappedLights = 0;
+    // Store each tapped light's index and angles: xy = range along the ray, zw = part within the column
+    uint tappedLightIndices[LOCAL_TAP_MAX_LIGHTS];
+    float4 tappedLightThetas[LOCAL_TAP_MAX_LIGHTS];
+    {
+        SliceClusterIterator it = (SliceClusterIterator)0;
+        it.tileWordsOffset = column.tileWordsOffset;
+        it.logSliceLo = _FogColumnNumKnots;
+        it.logSliceHi = _FogColumnNumKnots;
+        it.entityIndexNextMax = _SliceZBins[_FogColumnNumKnots * (1 + URP_FP_WORDS_PER_TILE)];
+        uint lightIndex;
+        [loop] while (_NumLocalTaps > 0 && numTappedLights < _LocalTapMaxLights && SliceClusterNext(it, lightIndex))
+        {
+            // Offset the index past the directional lights
+            lightIndex += URP_FP_DIRECTIONAL_LIGHTS_COUNT;
+
+            // Skip lights that need no taps
+            {
+                // Skip lights with zero intensity or that are not spot or point lights
+                float volumetricMultiplier = _LocalLightParams[lightIndex].x;
+                bool isPunctual = _AdditionalLightsPosition[lightIndex].w >= 0.5;
+                if (volumetricMultiplier <= 0 || !isPunctual)
+                    continue;
+                // Skip lights with neither shadow nor cookie
+                bool hasShadow = false;
+            #if defined(SUPPORT_LOCAL_LIGHTS_SHADOWS)
+                float4 shadowParams = _AdditionalShadowParams[lightIndex];
+                float volumetricShadowDimmer = _LocalLightParams[lightIndex].y;
+                hasShadow = shadowParams.w >= 0 && shadowParams.x > 0 && volumetricShadowDimmer > 0;
+            #endif
+                if (!hasShadow && !(LightCookiesAvailable() && IsLightCookieEnabled(lightIndex)))
+                    continue;
+            }
+
+            // Compute the light's angles from the perpendicular to the ray, and skip lights the column's ray misses
+            float4 thetas;
+            {
+                float4 attenuationParams = _AdditionalLightsAttenuation[lightIndex];
+
+                // Drop the perpendicular from the light to the ray, and skip lights whose range the ray misses
+                float3 originToLight;
+                float tClosest;
+                float DSq;
+                LightRayPerpendicular(column, _AdditionalLightsPosition[lightIndex].xyz, originToLight, tClosest, DSq);
+                float halfChordSq = rcp(attenuationParams.x) - DSq;
+                if (halfChordSq <= 0)
+                    continue;
+                float rcpD = rsqrt(DSq);
+
+                // Take the chord the light's range cuts from the ray
+                float thetaRangeEnd = FastATan(sqrt(halfChordSq) * rcpD);
+                float thetaRangeStart = -thetaRangeEnd;
+
+                // Narrow a spot light's range to its outer cone, and skip spots whose cone the ray misses
+                if (attenuationParams.z > 0)
+                {
+                    float axisInPlane;
+                    float axisTheta;
+                    SpotAxisInRayPlane(column, -_AdditionalLightsSpotDir[lightIndex].xyz, originToLight, tClosest, rcpD, axisInPlane, axisTheta);
+                    float cosOuter = -attenuationParams.w * rcp(attenuationParams.z);
+                    if (cosOuter >= axisInPlane)
+                        continue;
+                    float outerHalfWidth = FastACos(cosOuter * rcp(axisInPlane));
+                    thetaRangeStart = max(thetaRangeStart, axisTheta - outerHalfWidth);
+                    thetaRangeEnd = min(thetaRangeEnd, axisTheta + outerHalfWidth);
+                }
+                // Skip ranges so narrow that the angle per tap would round to zero in half float
+                if (thetaRangeEnd - thetaRangeStart < 1e-4)
+                    continue;
+
+                // Clip the range to the column
+                float thetaStart = max(thetaRangeStart, FastATan((tNear - tClosest) * rcpD));
+                float thetaEnd = min(thetaRangeEnd, FastATan((tFar - tClosest) * rcpD));
+                if (thetaEnd - thetaStart < 1e-4)
+                    continue;
+
+                thetas = float4(thetaRangeStart, thetaRangeEnd, thetaStart, thetaEnd);
+            }
+
+            tappedLightIndices[numTappedLights] = lightIndex;
+            tappedLightThetas[numTappedLights] = thetas;
+            numTappedLights++;
+        }
+    }
+
+    // Pick the coarsening: double every light's angle per tap until the column's taps fit
+    // Five doublings fit any light's range in one tap, so this always ends
+    uint coarsening = 0;
+    [loop] for (;; coarsening++)
+    {
+        uint numCoarsenedTaps = 0;
+        [loop] for (uint slot = 0; slot < numTappedLights; slot++)
+        {
+            uint2 tapRange = LocalTapRange(tappedLightThetas[slot], coarsening);
+            numCoarsenedTaps += tapRange.y - tapRange.x + 1;
+        }
+        if (numCoarsenedTaps <= _LocalTapMaxTaps || coarsening == 5)
+            break;
+    }
+
+    // Write the column's header: each light's two words, then the light count
+    uint numTaps = 0;
+    // Pack each light's first grid tap index, 8 bits per slot, for the fetch below
+    uint slotInfoLo = 0;
+    uint slotInfoHi = 0;
+    {
+        [loop] for (uint slot = 0; slot < numTappedLights; slot++)
+        {
+            float4 thetas = tappedLightThetas[slot];
+            uint2 tapRange = LocalTapRange(thetas, coarsening);
+            uint firstTap = tapRange.x;
+            uint numSlotTaps = tapRange.y - tapRange.x + 1;
+
+            // Quantize the first tap's start angle and the angle per tap to half floats
+            float deltaTheta = LocalTapDeltaTheta(thetas, coarsening);
+            uint packedFirstTap = f32tof16(thetas.x + firstTap * deltaTheta);
+            uint packedDeltaTheta = f32tof16(deltaTheta);
+
+            // Compute the cuts against the half precision grid the taps are fetched on
+            uint startCut;
+            uint endCut;
+            {
+                float storedFirstTap = f16tof32(packedFirstTap);
+                float rcpStoredDeltaTheta = rcp(f16tof32(packedDeltaTheta));
+                startCut = (uint)(saturate((thetas.z - storedFirstTap) * rcpStoredDeltaTheta) * 63 + 0.5);
+                endCut = (uint)(saturate((thetas.w - storedFirstTap) * rcpStoredDeltaTheta - (float)(numSlotTaps - 1)) * 63 + 0.5);
+            }
+
+            _LocalTapsRW[LocalTapWordIndex(1 + 2 * slot, tapColumnBase)] = tappedLightIndices[slot] | (numTaps << 8) | (numSlotTaps << 14) | (startCut << 20) | (endCut << 26);
+            _LocalTapsRW[LocalTapWordIndex(2 + 2 * slot, tapColumnBase)] = packedFirstTap | (packedDeltaTheta << 16);
+            numTaps += numSlotTaps;
+
+            uint slotInfo = firstTap << (8 * (slot & 3));
+            if (slot < 4)
+                slotInfoLo |= slotInfo;
+            else
+                slotInfoHi |= slotInfo;
+        }
+        _LocalTapsRW[LocalTapWordIndex(0, tapColumnBase)] = numTappedLights;
+    }
+
+    // Fetch the taps, in one loop over all the column's taps so a wave's lanes stay on the same path
+    {
+        // Track the light the current tap belongs to: its slot, where its taps end, and its perpendicular to the ray
+        uint tapSlot = 0;
+        uint slotTapEnd = 0;
+        uint lightIndex = 0;
+        float tClosest = 0;
+        float D = 0;
+        float tapDeltaTheta = 0;
+        // Track the light's angular range within the column, which cuts its first and last taps
+        float slotThetaStart = 0;
+        float slotThetaEnd = 0;
+        // Track the current tap's grid end angle, cut end angle and end along the ray
+        float tapTheta = 0;
+        float tapThetaEnd = 0;
+        float tapTEnd = 0;
+        // Track the tap's index on the light's grid and the grid's start angle
+        uint gridTap = 0;
+        float thetaGrid = 0;
+        // Sample shadows and cookies once per grid-aligned group of stride taps, shortening the strides on a coarsened grid
+        uint shadowStride = max(_LocalShadowTapStride >> coarsening, 1u);
+        uint cookieStride = max(_LocalCookieTapStride >> coarsening, 1u);
+        uint shadowSampleEnd = 0;
+        uint cookieSampleEnd = 0;
+        float shadowValue = 1;
+        float3 cookieValue = 1;
+        LocalCookie cookie = (LocalCookie)0;
+    #if defined(SUPPORT_LOCAL_LIGHTS_SHADOWS)
+        bool hasShadow = false;
+        float4 shadowParams = 0;
+        float4 volumetricParams = 0;
+        LocalShadowSlice shadowSlice = (LocalShadowSlice)0;
+    #endif
+        [loop] for (uint tap = 0; tap < numTaps; tap++)
+        {
+            // Advance to the next light that has taps
+            [loop] while (tap == slotTapEnd)
+            {
+                // Read the light's header words back
+                uint slotState = _LocalTapsRW[LocalTapWordIndex(1 + 2 * tapSlot, tapColumnBase)];
+                uint tapsWord = _LocalTapsRW[LocalTapWordIndex(2 + 2 * tapSlot, tapColumnBase)];
+                uint slotInfo = ((tapSlot < 4 ? slotInfoLo : slotInfoHi) >> (8 * (tapSlot & 3))) & 0xFF;
+                tapSlot++;
+                lightIndex = slotState & 0xFF;
+                slotTapEnd += (slotState >> 14) & 0x3F;
+
+                {
+                    float3 originToLight;
+                    float DSq;
+                    LightRayPerpendicular(column, _AdditionalLightsPosition[lightIndex].xyz, originToLight, tClosest, DSq);
+                    D = sqrt(DSq);
+                }
+
+                // Unpack the light's tap grid and its cut range within the column, and start at the first tap
+                {
+                    tapTheta = f16tof32(tapsWord & 0xFFFF);
+                    tapDeltaTheta = f16tof32(tapsWord >> 16);
+                    float numSlotTaps = (float)((slotState >> 14) & 0x3F);
+                    slotThetaStart = tapTheta + (float)((slotState >> 20) & 0x3F) * (1.0 / 63.0) * tapDeltaTheta;
+                    slotThetaEnd = tapTheta + (numSlotTaps - 1 + (float)(slotState >> 26) * (1.0 / 63.0)) * tapDeltaTheta;
+                    tapThetaEnd = clamp(tapTheta, slotThetaStart, slotThetaEnd);
+                    tapTEnd = LocalTapDistance(tapThetaEnd, tClosest, D, tNear, tFar);
+                    gridTap = slotInfo;
+                    thetaGrid = tapTheta - gridTap * tapDeltaTheta;
+                    shadowSampleEnd = gridTap;
+                    cookieSampleEnd = gridTap;
+                }
+
+                // Load the light's cookie atlas rect and project the ray into cookie space
+                cookie.enabled = LightCookiesAvailable() && IsLightCookieEnabled(lightIndex);
+                if (cookie.enabled)
+                {
+                    cookie.isSpot = GetLightCookieLightType(lightIndex) == URP_LIGHT_TYPE_SPOT;
+                    cookie.rect = GetLightCookieAtlasUVRect(lightIndex);
+                    cookie.projection = ProjectLocalRay(GetLightCookieWorldToLightMatrix(lightIndex), rayOriginWS, rayDirWS);
+                }
+
+            #if defined(SUPPORT_LOCAL_LIGHTS_SHADOWS)
+                // Load the light's shadow parameters, leaving the slice to the first sample
+                shadowParams = _AdditionalShadowParams[lightIndex];
+                volumetricParams = _LocalLightParams[lightIndex];
+                hasShadow = shadowParams.w >= 0 && shadowParams.x > 0 && volumetricParams.y > 0;
+                shadowSlice.index = 0xFFFFFFFFu;
+            #endif
+            }
+
+            // Step to the tap, cut to the light's angular range within the column, and weight it
+            LocalTapSpan tapSpan;
+            float tapWeight;
+            {
+                tapSpan.thetaStart = tapThetaEnd;
+                tapSpan.tStart = tapTEnd;
+                tapTheta += tapDeltaTheta;
+                tapThetaEnd = clamp(tapTheta, slotThetaStart, slotThetaEnd);
+                tapTEnd = max(LocalTapDistance(tapThetaEnd, tClosest, D, tNear, tFar), tapSpan.tStart);
+                tapSpan.thetaEnd = tapThetaEnd;
+                tapSpan.tEnd = tapTEnd;
+                // Take the tap's angular middle, where the inverse square falloff centers its weight
+                float sinMiddle;
+                sincos(0.5 * (tapSpan.thetaStart + tapSpan.thetaEnd), sinMiddle, tapSpan.cosMiddle);
+                tapSpan.tMiddle = clamp(tClosest + sinMiddle * rcp(tapSpan.cosMiddle) * D, tapSpan.tStart, tapSpan.tEnd);
+                tapSpan.width = columnWidthPerDist * tapSpan.tMiddle;
+                // Weight the tap by the phase function at cos(scattering angle) = -sin θ; the window and spot are averaged separately
+                tapWeight = CornetteShanksPhaseFunction(_Anisotropy, -sinMiddle);
+            }
+
+            float3 tapValue = 1;
+        #if defined(SUPPORT_LOCAL_LIGHTS_SHADOWS)
+            // Sample the shadow once per stride group and reuse it across the group's taps
+            if (hasShadow)
+            {
+                if (gridTap >= shadowSampleEnd)
+                {
+                    uint groupStart = gridTap & ~(shadowStride - 1);
+                    shadowSampleEnd = groupStart + shadowStride;
+                    LocalTapSpan span = tapSpan;
+                    if (shadowStride > 1)
+                        span = LocalTapGroupSpan(thetaGrid + groupStart * tapDeltaTheta, thetaGrid + shadowSampleEnd * tapDeltaTheta, slotThetaStart, slotThetaEnd, tClosest, D, tNear, tFar, columnWidthPerDist);
+
+                    float3 positionWS = rayOriginWS + span.tMiddle * rayDirWS;
+                    float3 cameraToPosition = positionWS - _CameraPositionWS.xyz;
+                    float fade = saturate(dot(cameraToPosition, cameraToPosition) * _AdditionalShadowFadeParams.x + _AdditionalShadowFadeParams.y);
+                    shadowValue = 1;
+                    if (fade < 1)
+                    {
+                        float3 lightToPosition = positionWS - _AdditionalLightsPosition[lightIndex].xyz;
+                        uint slice = (uint)shadowParams.w;
+                        if (shadowParams.z > 0.5)
+                            slice += (uint)CubeMapFaceID(lightToPosition);
+                        slice = min(slice, (uint)(MAX_VISIBLE_LIGHTS - 1));
+                        if (slice != shadowSlice.index)
+                        {
+                            shadowSlice.index = slice;
+                            shadowSlice.rect = _LocalShadowSliceRects[slice];
+                            shadowSlice.projection = ProjectLocalRay(_AdditionalLightsWorldToShadow[slice], rayOriginWS, rayDirWS);
+                        }
+                        float4 rect = shadowSlice.rect;
+                        // Project the segment into atlas uv
+                        LocalProjectedTap projectedTap = ProjectLocalTap(shadowSlice.projection, span.tStart, span.tMiddle, span.tEnd, span.width);
+                        // Scale the depth along the light's axis by the far plane, as the moments store it
+                        float depth = projectedTap.w * rect.w;
+
+                        float visibility = 1;
+                        if (rect.z > 0 && depth > 0 && depth < 1)
+                        {
+                            float2 uv = projectedTap.uv;
+
+                            // Build the footprint: the projected segment extended by the column's cross-section, an ellipse
+                            float alongLength = length(projectedTap.along);
+                            float2 alongDir = alongLength > 1e-7 ? projectedTap.along * rcp(alongLength) : float2(1, 0);
+                            float cosRayToLight = abs(dot(rayDirWS, lightToPosition)) * rsqrt(max(dot(lightToPosition, lightToPosition), FLT_MIN));
+                            float2 uvDerivAlong = alongDir * (alongLength + projectedTap.widthUV * cosRayToLight);
+                            float2 uvDerivAcross = float2(-alongDir.y, alongDir.x) * projectedTap.widthUV;
+
+                            // Shrink the footprint and inset the sample so the filter and its mips never reach a neighbouring slice
+                            float2 rectSize = float2(rect.z, rect.z * _LocalShadowMomentsParams.x);
+                            float2 extent = abs(uvDerivAlong) + abs(uvDerivAcross);
+                            float footprintScale = min(1, 0.25 * min(rectSize.x * rcp(max(extent.x, FLT_MIN)), rectSize.y * rcp(max(extent.y, FLT_MIN))));
+                            uvDerivAlong *= footprintScale;
+                            uvDerivAcross *= footprintScale;
+                            float2 inset = 1.5 * footprintScale * extent + _LocalShadowMomentsParams.yz;
+                            float2 uvMin = rect.xy + inset;
+                            float2 uvMax = rect.xy + rectSize - inset;
+                            uv = all(uvMin <= uvMax) ? clamp(uv, uvMin, uvMax) : rect.xy + 0.5 * rectSize;
+
+                            float4 moments = SAMPLE_TEXTURE2D_GRAD(_AdditionalShadowMoments, sampler_AdditionalShadowMoments, uv, uvDerivAlong, uvDerivAcross);
+                            moments = ShadowMoments_Decode16MSM(moments);
+                            // Bias for 16-bit moments (Peters and Klein 2015)
+                            const float momentBias = 3e-5;
+                            const float lightLeakBias = 0.0;
+                            float3 z;
+                            float4 b;
+                            ShadowMoments_SolveMSM(moments, depth, momentBias, z, b);
+                            visibility = ShadowMoments_SolveDelta3MSM(z, b.xy, lightLeakBias);
+                        }
+                        visibility = lerp(1, visibility, shadowParams.x);
+                        visibility = lerp(visibility, 1, fade);
+                        // Apply the shadow multiplier as lerp(1, visibility, y), using the (1 - y) term precomputed on the CPU
+                        shadowValue = visibility * volumetricParams.y + volumetricParams.z;
+                    }
+                }
+                tapValue = shadowValue;
+            }
+        #endif
+            // Sample the cookie once per stride group and reuse it across the group's taps
+            if (cookie.enabled)
+            {
+                if (gridTap >= cookieSampleEnd)
+                {
+                    uint groupStart = gridTap & ~(cookieStride - 1);
+                    cookieSampleEnd = groupStart + cookieStride;
+                    LocalTapSpan span = tapSpan;
+                    if (cookieStride > 1)
+                        span = LocalTapGroupSpan(thetaGrid + groupStart * tapDeltaTheta, thetaGrid + cookieSampleEnd * tapDeltaTheta, slotThetaStart, slotThetaEnd, tClosest, D, tNear, tFar, columnWidthPerDist);
+
+                    // Cap the lod footprint at 1/32 of the rect and inset samples by 2.5x it, so mip blending stays inside the unpadded rect
+                    float2 maxFootprint = 0.03125 * cookie.rect.xy;
+                    float4 color = 1;
+                    if (cookie.isSpot)
+                    {
+                        LocalProjectedTap projectedTap = ProjectLocalTap(cookie.projection, span.tStart, span.tMiddle, span.tEnd, span.width);
+                        // Skip taps behind the spot's apex, where its falloff is already zero
+                        if (projectedTap.w > 0)
+                        {
+                            // Convert ndc to atlas uv, which scales by half the rect
+                            float2 ndcToUV = 0.5 * cookie.rect.xy;
+                            float2 uvMiddle = ndcToUV * clamp(projectedTap.uv + 1, 0, 2) + cookie.rect.zw;
+                            float2 along = ndcToUV * projectedTap.along;
+                            float alongLength = length(along);
+                            float2 alongDir = alongLength > FLT_EPS ? along * rcp(alongLength) : float2(1, 0);
+                            float halfAlong = 0.5 * alongLength;
+                            // Pick the lod footprint from the span.width or a 16th of the line, whichever is coarser, up to the cap
+                            float2 lodFootprint = min(max(ndcToUV * projectedTap.widthUV, halfAlong * (1.0 / 8.0)), maxFootprint);
+                            float2 uvMin = cookie.rect.zw + 2.5 * lodFootprint;
+                            float2 uvMax = cookie.rect.zw + cookie.rect.xy - 2.5 * lodFootprint;
+                            uvMiddle = clamp(uvMiddle, uvMin, uvMax);
+                            // Keep the line inside the inset rect
+                            float2 room = min(uvMiddle - uvMin, uvMax - uvMiddle) * rcp(max(abs(alongDir), FLT_EPS));
+                            halfAlong = min(halfAlong, min(room.x, room.y));
+                            // Shorten the line to what the filter's 16 samples cover at the capped lod
+                            along = alongDir * (2 * min(halfAlong, 8 * min(lodFootprint.x, lodFootprint.y)));
+                            float2 across = float2(-alongDir.y, alongDir.x) * lodFootprint;
+                            color = SAMPLE_TEXTURE2D_GRAD(_AdditionalLightsCookieAtlasTexture, sampler_TrilinearClamp_Aniso16, uvMiddle, along, across);
+                        }
+                    }
+                    else
+                    {
+                        // Average 4 equiangular sub-samples across the segment
+                        float thetaStep = 0.25 * (span.thetaEnd - span.thetaStart);
+                        // Convert the span.width's angle at the middle's distance to uv, as the octahedral map spreads 4π steradians over the unit square
+                        float2 footprintUV = min(cookie.rect.xy * (0.2821 * span.width * span.cosMiddle * rcp(D)), maxFootprint);
+                        float2 inset = 2.5 * footprintUV;
+                        color = 0;
+                        // Scale each sub-sample's position by cos θ, which the octahedral encode ignores, and rotate θ by the step
+                        float3 closest = cookie.projection.rayOrigin.xyz + tClosest * cookie.projection.rayDir.xyz;
+                        float3 along = D * cookie.projection.rayDir.xyz;
+                        float sinTheta, cosTheta, sinStep, cosStep;
+                        sincos(span.thetaStart + 0.5 * thetaStep, sinTheta, cosTheta);
+                        sincos(thetaStep, sinStep, cosStep);
+                        [unroll] for (uint i = 0; i < 4; i++)
+                        {
+                            float3 coord = cosTheta * closest + sinTheta * along;
+                            float sinNext = sinTheta * cosStep + cosTheta * sinStep;
+                            cosTheta = cosTheta * cosStep - sinTheta * sinStep;
+                            sinTheta = sinNext;
+                            float2 uv = saturate(PackNormalOctQuadEncode(coord) * 0.5 + 0.5);
+                            uv = clamp(cookie.rect.xy * uv + cookie.rect.zw, cookie.rect.zw + inset, cookie.rect.zw + cookie.rect.xy - inset);
+                            color += SAMPLE_TEXTURE2D_GRAD(_AdditionalLightsCookieAtlasTexture, sampler_TrilinearClamp, uv, float2(footprintUV.x, 0), float2(0, footprintUV.y));
+                        }
+                        color *= 0.25;
+                    }
+                    cookieValue = IsAdditionalLightsCookieAtlasTextureRGBFormat() ? color.rgb
+                        : IsAdditionalLightsCookieAtlasTextureAlphaFormat() ? color.aaa
+                        : color.rrr;
+                }
+                tapValue *= cookieValue;
+            }
+
+            // Pack the tap's weight and 8-bit color into one word
+            uint3 packedValue = (uint3)(saturate(tapValue) * 255 + 0.5);
+            _LocalTapsRW[LocalTapWordIndex(LOCAL_TAP_FIRST_WORD + tap, tapColumnBase)] = (PackLocalTapWeight(tapWeight) << 24) | (packedValue.r << 16) | (packedValue.g << 8) | packedValue.b;
+            gridTap++;
+        }
+    }
+#endif
+}

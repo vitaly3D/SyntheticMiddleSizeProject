@@ -1,0 +1,259 @@
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/GlobalSamplers.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/TextureXR.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/VolumeRendering.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/VolumetricFog.hlsl"
+
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
+
+#pragma kernel VoxelizeGlobalFog
+#pragma kernel VoxelizeFogVolumes
+
+#pragma multi_compile_local _ DISABLE_TEXTURE2D_X_ARRAY
+
+#define GROUP_SIZE 8
+
+CBUFFER_START(VolumeVoxelizationConstants)
+    float4x4 _FogColumnCoordToViewDirWS;
+    float4   _DepthDecodingParams;
+    float4   _DepthEncodingParams;
+    float4   _FogColumnGridSize;            // (w, h, 1/w, 1/h)
+    float4   _CameraPositionWS;
+    float4   _VolumetricFogScattering;    // rgb = extinction * albedo
+    float    _FogDensity;
+    float    _FogAmbientMultiplier;
+    float    _FogBaseHeight;
+    float2   _FogExponents;     // x = 1/H, y = H
+    float    _VolumetricFogDensityTextureTiling; // repetitions per meter
+    uint     _FogColumnNumKnots;
+    uint     _NumDensitySamples;
+    int      _FogDensityMode; // VOLUMETRIC_FOG_DENSITY_MODE_*
+    uint     _FogVoxelized;
+    // Describe the Fog Volume that one VoxelizeFogVolumes dispatch blends.
+    uint     _FogVolumeIndex;
+    int      _FogVolumeDensityTextureMode;
+    uint2    _FogVolumeColumnOffset;
+    float    _FogVolumeTime;
+CBUFFER_END
+
+TEXTURE2D_X(_MaxZMaskTexture);
+TEXTURE3D(_FogDensityTexture);
+
+// Keep in sync with FogVolumeData in FogVolumeCullingJob.cs.
+struct FogVolumeData
+{
+    float4 axisX;
+    float4 axisY;
+    float4 axisZ;
+    float4 center;
+    float4 scattering;
+    float4 columnBounds; // xy = bottom-left, zw = top-right, in fog columns
+    float3 densityTextureTiling;
+    uint flags; // k_FogVolumeFlag* bits, then the blend mode from k_FogVolumeBlendModeShift
+    float3 densityTextureScrollSpeed;
+    float ambientMultiplier;
+};
+
+StructuredBuffer<FogVolumeData> _FogVolumes;
+TEXTURE3D(_FogVolumeDensityTexture);
+SAMPLER(sampler_FogVolumeDensityTexture);
+
+// Keep in sync with FogVolumeFlags in FogVolumeCullingJob.cs.
+static const uint k_FogVolumeFlagDensityTexture = 1;
+static const uint k_FogVolumeFlagOverrideAmbientMultiplier = 2;
+
+// Keep in sync with FogVolumeData.flags in FogVolumeCullingJob.cs and FogVolumeBlendMode in FogVolume.cs.
+static const uint k_FogVolumeBlendModeShift = 2;
+static const uint k_FogVolumeBlendModeOverwrite = 0;
+static const uint k_FogVolumeBlendModeAdd = 1;
+static const uint k_FogVolumeBlendModeMultiply = 2;
+static const uint k_FogVolumeBlendModeMin = 3;
+static const uint k_FogVolumeBlendModeMax = 4;
+
+// Keep in sync with DensityTextureMode in VoxelizeFogVolumesPass.cs.
+static const int k_DensityTextureModeNone = 0;
+static const int k_DensityTextureModeAlpha = 2;
+static const int k_DensityTextureModeRed = 3;
+
+// Store each fog column's density samples, see PackFogColumnDensity.
+RW_TEXTURE3D(uint, _DensitySamples);
+
+// Fill each column's density samples with the global fog, averaged over each sample's stretch of the ray.
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void VoxelizeGlobalFog(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 columnCoord = dispatchThreadId.xy;
+
+    if (columnCoord.x >= (uint)_FogColumnGridSize.x || columnCoord.y >= (uint)_FogColumnGridSize.y)
+        return;
+
+    FogColumnSchedule schedule = UnpackFogColumnSchedule(LOAD_TEXTURE2D_X(_MaxZMaskTexture, columnCoord), _FogColumnNumKnots);
+    // Fill the samples with one value: no fog, for Fog Volumes to blend into, or the constant fog.
+    if (_FogVoxelized == 0 || _FogDensityMode == VOLUMETRIC_FOG_DENSITY_MODE_CONSTANT)
+    {
+        float4 uniformDensity = _FogVoxelized == 0 ? 0 : float4(_VolumetricFogScattering.rgb, _FogDensity);
+        uint2 packedUniformDensity = PackFogColumnDensity(uniformDensity, _FogAmbientMultiplier);
+        uint sampleEnd = FogSamplesBeforeKnot(schedule.lastKnot, _FogColumnNumKnots, _NumDensitySamples);
+        for (uint uniformSample = 0; uniformSample < sampleEnd; uniformSample++)
+        {
+            uint3 texel = uint3(columnCoord, 2 * uniformSample);
+            _DensitySamples[texel] = packedUniformDensity.x;
+            _DensitySamples[texel + uint3(0, 0, 1)] = packedUniformDensity.y;
+        }
+        return;
+    }
+
+    // Find the column center's world-space view ray, scaled to reach view-space z = 1.
+    float2 centerCoord = columnCoord + float2(0.5, 0.5);
+    float3 unitPlaneHit = mul(-float4(centerCoord, 1, 1), _FogColumnCoordToViewDirWS).xyz;
+    float unitPlaneDist = length(unitPlaneHit);
+    float3 rayDirWS = unitPlaneHit * rcp(unitPlaneDist);
+    float columnWidthPerDepth = length(_FogColumnCoordToViewDirWS[0].xyz);
+
+    // Walk each knot step's density samples, spaced evenly in knot position.
+    float z0 = FogKnotDepth(0, schedule, _DepthDecodingParams);
+    uint densitySample = 0;
+    for (uint knot = 1; knot <= schedule.lastKnot; knot++)
+    {
+        uint stepEndSample = FogSamplesBeforeKnot(knot, _FogColumnNumKnots, _NumDensitySamples);
+        float rcpNumStepSamples = rcp((float)(stepEndSample - densitySample));
+        for (uint stepSample = 0; densitySample < stepEndSample; densitySample++, stepSample++)
+        {
+            float z1 = densitySample + 1 < stepEndSample ? FogKnotDepth(knot - 1 + (stepSample + 1) * rcpNumStepSamples, schedule, _DepthDecodingParams) : FogKnotDepth(knot, schedule, _DepthDecodingParams);
+            float t0 = z0 * unitPlaneDist;
+            float h = max((z1 - z0) * unitPlaneDist, FLT_EPS);
+
+            // Average the height falloff over the sample's stretch of the ray.
+            float densityMultiplier = OpticalDepthHeightFog(1, _FogBaseHeight, _FogExponents, rayDirWS.y, _CameraPositionWS.y + t0 * rayDirWS.y, h) * rcp(h);
+            // Filter the density texture over the sample's stretch of the ray.
+            if (_FogDensityMode == VOLUMETRIC_FOG_DENSITY_MODE_TEXTURE)
+            {
+                float3 uvwStart = (_CameraPositionWS.xyz + z0 * unitPlaneHit) * _VolumetricFogDensityTextureTiling;
+                float3 uvwEnd = (_CameraPositionWS.xyz + z1 * unitPlaneHit) * _VolumetricFogDensityTextureTiling;
+                float zMid = 0.5 * (z0 + z1);
+                float3 uvwAcross = _FogColumnCoordToViewDirWS[0].xyz * (zMid * _VolumetricFogDensityTextureTiling);
+                densityMultiplier *= SampleDensityTextureSegment(TEXTURE3D_ARGS(_FogDensityTexture, sampler_TrilinearRepeat),
+                    uvwStart, uvwEnd, uvwAcross, h, columnWidthPerDepth * zMid).r;
+            }
+
+            float3 scattering = _VolumetricFogScattering.rgb * densityMultiplier;
+            float  extinction = _FogDensity * densityMultiplier;
+
+            uint2 packedDensity = PackFogColumnDensity(float4(scattering, extinction), _FogAmbientMultiplier);
+            uint3 texel = uint3(columnCoord, 2 * densitySample);
+            _DensitySamples[texel] = packedDensity.x;
+            _DensitySamples[texel + uint3(0, 0, 1)] = packedDensity.y;
+            z0 = z1;
+        }
+    }
+}
+
+// Blend one Fog Volume into the density samples its box covers in each column.
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void VoxelizeFogVolumes(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint2 columnCoord = dispatchThreadId.xy + _FogVolumeColumnOffset;
+
+    if (columnCoord.x >= (uint)_FogColumnGridSize.x || columnCoord.y >= (uint)_FogColumnGridSize.y)
+        return;
+
+    float2 centerCoord = columnCoord + float2(0.5, 0.5);
+    float3 unitPlaneHit = mul(-float4(centerCoord, 1, 1), _FogColumnCoordToViewDirWS).xyz;
+    float unitPlaneDist = length(unitPlaneHit);
+    float3 acrossPerDepth = _FogColumnCoordToViewDirWS[0].xyz;
+    FogColumnSchedule schedule = UnpackFogColumnSchedule(LOAD_TEXTURE2D_X(_MaxZMaskTexture, columnCoord), _FogColumnNumKnots);
+    float columnEnd = FogKnotDepth(schedule.lastKnot, schedule, _DepthDecodingParams);
+
+    // Skip columns outside the volume's screen rect.
+    FogVolumeData fogVolume = _FogVolumes[_FogVolumeIndex];
+    if (any(centerCoord < fogVolume.columnBounds.xy) || any(centerCoord > fogVolume.columnBounds.zw))
+        return;
+
+    // Transform the column's ray into box space, where the box spans [-1, 1].
+    float3 cameraOffset = _CameraPositionWS.xyz - fogVolume.center.xyz;
+    float3 originLS = float3(dot(cameraOffset, fogVolume.axisX.xyz), dot(cameraOffset, fogVolume.axisY.xyz), dot(cameraOffset, fogVolume.axisZ.xyz));
+    float3 dirLS = float3(dot(unitPlaneHit, fogVolume.axisX.xyz), dot(unitPlaneHit, fogVolume.axisY.xyz), dot(unitPlaneHit, fogVolume.axisZ.xyz));
+    float3 rcpDirLS = rcp(abs(dirLS) < 1e-8 ? float3(1e-8, 1e-8, 1e-8) : dirLS);
+    // Clip the ray to the box, as view depths, ending at the column's last knot.
+    float3 slabA = (-1 - originLS) * rcpDirLS;
+    float3 slabB = (1 - originLS) * rcpDirLS;
+    float3 slabMin = min(slabA, slabB);
+    float3 slabMax = max(slabA, slabB);
+    float zEntry = Max3(slabMin.x, slabMin.y, slabMin.z);
+    float zExit = min(Min3(slabMax.x, slabMax.y, slabMax.z), columnEnd);
+    if (zExit <= zEntry)
+        return;
+
+    // Map box space to density texture UVW, with tiling and scrolling.
+    float3 toUVW = 0.5 * fogVolume.densityTextureTiling;
+    float3 uvwOffset = 0.5 * fogVolume.densityTextureTiling - fogVolume.densityTextureScrollSpeed * _FogVolumeTime;
+    float3 acrossLS = float3(dot(acrossPerDepth, fogVolume.axisX.xyz), dot(acrossPerDepth, fogVolume.axisY.xyz), dot(acrossPerDepth, fogVolume.axisZ.xyz));
+    float widthPerDepth = length(acrossPerDepth);
+
+    // Find the knot steps holding the clipped ray's ends.
+    uint knotLo = clamp((uint)ceil(FogKnotPosition(saturate(EncodeLogarithmicDepthGeneralized(zEntry, _DepthEncodingParams)), schedule)), 1u, schedule.lastKnot);
+    uint knotHi = clamp((uint)ceil(FogKnotPosition(saturate(EncodeLogarithmicDepthGeneralized(zExit, _DepthEncodingParams)), schedule)), knotLo, schedule.lastKnot);
+    float z0 = FogKnotDepth(knotLo - 1, schedule, _DepthDecodingParams);
+    uint densitySample = FogSamplesBeforeKnot(knotLo - 1, _FogColumnNumKnots, _NumDensitySamples);
+    for (uint knot = knotLo; knot <= knotHi; knot++)
+    {
+        uint stepEndSample = FogSamplesBeforeKnot(knot, _FogColumnNumKnots, _NumDensitySamples);
+        float rcpNumStepSamples = rcp((float)(stepEndSample - densitySample));
+        for (uint stepSample = 0; densitySample < stepEndSample; densitySample++, stepSample++)
+        {
+            float z1 = densitySample + 1 < stepEndSample ? FogKnotDepth(knot - 1 + (stepSample + 1) * rcpNumStepSamples, schedule, _DepthDecodingParams) : FogKnotDepth(knot, schedule, _DepthDecodingParams);
+            float stretchStart = max(z0, zEntry);
+            float stretchEnd = min(z1, zExit);
+            if (stretchEnd > stretchStart)
+            {
+                // Weight the blend by the sample's share inside the box, assuming uniform fog across the sample.
+                float coverage = (stretchEnd - stretchStart) * rcp(z1 - z0);
+
+                // Tint the albedo by RGB and scale the density by alpha.
+                float4 densityTexel = 1.0;
+                [branch]
+                if ((fogVolume.flags & k_FogVolumeFlagDensityTexture) != 0)
+                {
+                    // Treat a missing 3D texture as no fog.
+                    densityTexel = 0.0;
+                    if (_FogVolumeDensityTextureMode != k_DensityTextureModeNone)
+                    {
+                        float3 uvwStart = (originLS + stretchStart * dirLS) * toUVW + uvwOffset;
+                        float3 uvwEnd = (originLS + stretchEnd * dirLS) * toUVW + uvwOffset;
+                        // Filter across the froxel's width at the middle of the clipped stretch.
+                        float stretchMiddle = 0.5 * (stretchStart + stretchEnd);
+                        densityTexel = SampleDensityTextureSegment(TEXTURE3D_ARGS(_FogVolumeDensityTexture, sampler_FogVolumeDensityTexture),
+                            uvwStart, uvwEnd, acrossLS * (stretchMiddle * toUVW), (stretchEnd - stretchStart) * unitPlaneDist, widthPerDepth * stretchMiddle);
+                        if (_FogVolumeDensityTextureMode == k_DensityTextureModeAlpha)
+                            densityTexel.rgb = 1.0;
+                        else if (_FogVolumeDensityTextureMode == k_DensityTextureModeRed)
+                            densityTexel = float4(1.0, 1.0, 1.0, densityTexel.r);
+                    }
+                }
+                float4 density = fogVolume.scattering * float4(densityTexel.rgb * densityTexel.a, densityTexel.a);
+
+                // Combine with the sample's current density by the volume's blend mode.
+                uint3 texel = uint3(columnCoord, 2 * densitySample);
+                uint2 packedSampleDensity = uint2(_DensitySamples[texel], _DensitySamples[texel + uint3(0, 0, 1)]);
+                float4 sampleDensity = UnpackFogColumnDensity(packedSampleDensity);
+                float sampleAmbientMultiplier = UnpackFogColumnAmbientMultiplier(packedSampleDensity);
+                float4 blendedDensity;
+                switch (fogVolume.flags >> k_FogVolumeBlendModeShift)
+                {
+                    case k_FogVolumeBlendModeOverwrite: blendedDensity = density; break;
+                    case k_FogVolumeBlendModeMultiply: blendedDensity = sampleDensity * density; break;
+                    case k_FogVolumeBlendModeMin: blendedDensity = min(sampleDensity, density); break;
+                    case k_FogVolumeBlendModeMax: blendedDensity = max(sampleDensity, density); break;
+                    default: blendedDensity = sampleDensity + density; break;
+                }
+                // Move the ambient multiplier toward the volume's, so the last overlapping volume wins.
+                if ((fogVolume.flags & k_FogVolumeFlagOverrideAmbientMultiplier) != 0)
+                    sampleAmbientMultiplier = lerp(sampleAmbientMultiplier, fogVolume.ambientMultiplier, coverage);
+                uint2 packedBlendedDensity = PackFogColumnDensity(lerp(sampleDensity, blendedDensity, coverage), sampleAmbientMultiplier);
+                _DensitySamples[texel] = packedBlendedDensity.x;
+                _DensitySamples[texel + uint3(0, 0, 1)] = packedBlendedDensity.y;
+            }
+            z0 = z1;
+        }
+    }
+}

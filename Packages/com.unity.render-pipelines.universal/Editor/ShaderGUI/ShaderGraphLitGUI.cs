@@ -1,0 +1,116 @@
+using System;
+#if SCREEN_SPACE_CONTACT_SHADOWS
+using UnityEditor.Rendering;
+#endif
+using UnityEditor.Rendering.Universal;
+using UnityEditor.Rendering.Universal.ShaderGUI;
+using UnityEngine;
+using static Unity.Rendering.Universal.ShaderUtils;
+
+namespace UnityEditor
+{
+    // Used for ShaderGraph Lit shaders
+    class ShaderGraphLitGUI : BaseShaderGUI
+    {
+        public MaterialProperty workflowMode;
+
+        MaterialProperty[] properties;
+#if SCREEN_SPACE_CONTACT_SHADOWS
+        ContactShadowOffsetGUI.ContactShadowOffsetProperties contactShadowOffsetProperties;
+
+        public override void FillAdditionalFoldouts(MaterialHeaderScopeList materialScopesList)
+        {
+            if (contactShadowOffsetProperties.isValid)
+                materialScopesList.RegisterHeaderScope(ContactShadowOffsetGUI.Styles.header, (uint)Expandable.ContactShadowOffset, _ => ContactShadowOffsetGUI.DoContactShadowOffsetArea(contactShadowOffsetProperties, materialEditor));
+        }
+#endif
+
+        // Hidden when the material exposes no surface options.
+        protected override void DrawRenderFaceDropdown()
+        {
+            if (surfaceTypeProp == null)
+                return;
+
+            DoEnumPopup<UnityEditor.Rendering.Universal.ShaderGraph.RenderFace>(Styles.cullingText, cullingProp);
+        }
+
+        // collect properties from the material properties
+        public override void FindProperties(MaterialProperty[] properties)
+        {
+            // save off the list of all properties for shadergraph
+            this.properties = properties;
+
+            var material = materialEditor?.target as Material;
+            if (material == null)
+                return;
+
+            base.FindProperties(properties);
+            workflowMode = BaseShaderGUI.FindProperty(Property.SpecularWorkflowMode, properties, false);
+#if SCREEN_SPACE_CONTACT_SHADOWS
+            contactShadowOffsetProperties = new ContactShadowOffsetGUI.ContactShadowOffsetProperties(properties);
+#endif
+        }
+
+        public static void UpdateMaterial(Material material, MaterialUpdateType updateType)
+        {
+            // newly created materials should initialize the globalIlluminationFlags (default is off)
+            if (updateType == MaterialUpdateType.CreatedNewMaterial)
+                material.globalIlluminationFlags = MaterialGlobalIlluminationFlags.BakedEmission;
+
+            bool automaticRenderQueue = GetAutomaticQueueControlSetting(material);
+            BaseShaderGUI.UpdateMaterialSurfaceOptions(material, automaticRenderQueue);
+            LitGUI.SetupSpecularWorkflowKeyword(material, out bool isSpecularWorkflow);
+            BaseShaderGUI.UpdateMotionVectorKeywordsAndPass(material);
+#if ENABLE_VR && ENABLE_XR_MODULE
+            BaseShaderGUI.UpdateXRMotionVectorKeywordsAndPass(material);
+#endif
+
+            BaseShaderGUI.UpdateScreenSpaceReflectionsKeyword(material);
+            BaseShaderGUI.UpdateScreenSpaceReflectionContributeTransparentPassState(material);
+#if SCREEN_SPACE_CONTACT_SHADOWS
+            ContactShadowOffsetGUI.UpdatePassState(material);
+#endif
+        }
+
+        public override void ValidateMaterial(Material material)
+        {
+            if (material == null)
+                throw new ArgumentNullException("material");
+
+            UpdateMaterial(material, MaterialUpdateType.ModifiedMaterial);
+        }
+
+        public override void DrawSurfaceOptions(Material material)
+        {
+            if (material == null)
+                throw new ArgumentNullException("material");
+
+            // Use default labelWidth
+            EditorGUIUtility.labelWidth = 0f;
+
+            // Detect any changes to the material
+            if (workflowMode != null)
+                DoPopup(LitGUI.Styles.workflowModeText, workflowMode, Enum.GetNames(typeof(LitGUI.WorkflowMode)));
+            base.DrawSurfaceOptions(material);
+        }
+
+        // material main surface inputs
+        public override void DrawSurfaceInputs(Material material)
+        {
+            DrawShaderGraphProperties(properties);
+        }
+
+        public override void DrawAdvancedOptions(Material material)
+        {
+            // Always show the queue control field.  Only show the render queue field if queue control is set to user override
+            DoEnumPopup<QueueControl>(Styles.queueControl, queueControlProp);
+            if (material.HasProperty(Property.QueueControl) && material.GetFloat(Property.QueueControl) == (float)QueueControl.UserOverride)
+                materialEditor.RenderQueueField();
+            base.DrawAdvancedOptions(material);
+
+            // ignore emission color for shadergraphs, because shadergraphs don't have a hard-coded emission property, it's up to the user
+            materialEditor.DoubleSidedGIField();
+            DrawEmissionFlags(material);
+        }
+    }
+} // namespace UnityEditor

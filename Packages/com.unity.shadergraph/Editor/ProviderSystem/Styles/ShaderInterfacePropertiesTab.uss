@@ -1,0 +1,31 @@
+.sg-shader-interface-properties__list {
+    flex-grow: 1;
+}
+
+.sg-shader-interface-properties__row {
+    flex-direction: row;
+    align-items: center;
+    padding-left: 4px;
+    padding-right: 8px;
+}
+
+.sg-shader-interface-properties__row.sg-local-provider-highlighted .pill #selection-border {
+    background-color: rgba(68, 192, 255, 0.08);
+}
+
+.sg-shader-interface-properties__type {
+    flex-grow: 1;
+    -unity-text-align: middle-right;
+    color: var(--unity-colors-label-text-disabled);
+    font-size: 11px;
+}
+
+.sg-shader-interface-properties__empty {
+    padding: 8px;
+    white-space: normal;
+    color: var(--unity-colors-label-text-disabled);
+}
+
+.sg-shader-interface-properties--hidden {
+    display: none;
+}

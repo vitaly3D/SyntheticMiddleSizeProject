@@ -1,0 +1,36 @@
+using System;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.Utilities;
+
+namespace UnityEngine.InputSystem
+{
+#if UNITY_EDITOR || UNITY_INCLUDE_TESTS
+    /// <summary>
+    /// Snapshot of the state used by the input system.
+    /// </summary>
+    /// <remarks>
+    /// Can be taken across code reloads.
+    /// </remarks>
+    [Serializable]
+    internal struct InputSystemState
+    {
+        [NonSerialized] public InputManager manager;
+        [NonSerialized] public InputRemoting remote;
+        [SerializeField] public RemoteInputPlayerConnection remoteConnection;
+        [SerializeField] public InputManager.SerializedState managerState;
+        [SerializeField] public InputRemoting.SerializedState remotingState;
+#if UNITY_EDITOR
+        [SerializeField] public InputEditorUserSettings.SerializedState userSettings;
+        [SerializeField] public string systemObject;
+#endif
+        ////TODO: make these saved states capable of surviving code reloads
+        [NonSerialized] public ISavedState inputActionState;
+        [NonSerialized] public ISavedState touchState;
+        [NonSerialized] public int deviceSimulatorCount;
+        [NonSerialized] public ISavedState inputUserState;
+        [NonSerialized] public InputActionState projectWideActionsState;
+        [NonSerialized] public InputAction[] enabledProjectWideActions;
+    }
+#endif // UNITY_EDITOR || UNITY_INCLUDE_TESTS
+}

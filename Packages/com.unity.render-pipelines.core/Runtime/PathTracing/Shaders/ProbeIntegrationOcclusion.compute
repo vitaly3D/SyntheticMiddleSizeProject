@@ -1,0 +1,89 @@
+#pragma use_dxc dx12
+#pragma only_renderers d3d11 vulkan metal glcore
+#pragma multi_compile _ TERRAIN_RAY_MARCHING_ENABLED
+#pragma kernel IntegrateOcclusionCompute IntegrateOcclusion=IntegrateOcclusionCompute UNIFIED_RT_BACKEND_COMPUTE
+#pragma kernel IntegrateOcclusionHardware IntegrateOcclusion=IntegrateOcclusionHardware UNIFIED_RT_BACKEND_HARDWARE
+#pragma require inlineraytracing : UNIFIED_RT_BACKEND_HARDWARE
+
+#define UNIFIED_RT_GROUP_SIZE_X 128
+#define UNIFIED_RT_GROUP_SIZE_Y 1
+
+#include "PathTracing.hlsl"
+#include "LightSampling.hlsl"
+
+StructuredBuffer<float3> g_Positions;
+StructuredBuffer<int> g_PerProbeLightIndices;
+RWStructuredBuffer<float> g_Occlusion;
+uint g_ExpansionOffset;
+uint g_PositionsOffset;
+uint g_PerProbeLightIndicesOffset;
+uint g_MaxLightsPerProbe;
+uint g_SampleCount;
+uint g_SampleOffset;
+
+uint g_DispatchThreadCount;
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, 1, 1)]
+void IntegrateOcclusion(uint threadIndex : SV_DispatchThreadID, uint groupThreadIndex : SV_GroupIndex)
+{
+    if (threadIndex >= g_DispatchThreadCount)
+        return;
+
+    UnifiedRT::RayTracingAccelStruct accelStruct = UNIFIED_RT_GET_ACCEL_STRUCT(g_SceneAccelStruct);
+
+    const uint inProbeIdx = threadIndex / g_SampleCount;
+    const uint inProbeIdxWithOffset = inProbeIdx + g_PositionsOffset;
+    const uint inProbeSampleIdx = threadIndex % g_SampleCount;
+
+    float3 worldPosition = g_Positions[inProbeIdxWithOffset];
+
+    // Which probe in the expanded g_Occlusion buffer are we in?
+    const uint outProbeIdx = inProbeIdx * g_SampleCount + inProbeSampleIdx;
+
+    uint dimsOffset = 0;
+    for (uint indirectLightIndex = 0; indirectLightIndex < g_MaxLightsPerProbe; indirectLightIndex++)
+    {
+        // Which light in the expanded g_Occlusion buffer are we in?
+        const uint outOcclusionValueIdx = outProbeIdx * g_MaxLightsPerProbe + indirectLightIndex;
+        // Which light in the non-expanded g_PerProbeLightIndices buffer are we in?
+        const uint perProbeLightIndicesIdx = (inProbeIdx + g_ExpansionOffset) * g_MaxLightsPerProbe + indirectLightIndex + g_PerProbeLightIndicesOffset;
+
+        PathTracingSampler rngState;
+        rngState.Init(inProbeIdxWithOffset, g_SampleOffset + inProbeSampleIdx);
+
+        // NOTE: Do NOT attempt to refactor these nested if-statements to use 'continue'.
+        // FXC chokes on 'continue' instructions, resulting in completely incorrect output.
+        int lightIndex = g_PerProbeLightIndices[perProbeLightIndicesIdx];
+        if (lightIndex >= 0)
+        {
+            PTLight light;
+            if (lightIndex >= int(g_NumLights))
+                light = g_MainDirectionalLight[0];
+            else
+                light = FetchLight(lightIndex);
+
+            if (light.type == SPOT_LIGHT || light.type == POINT_LIGHT || light.type == DIRECTIONAL_LIGHT)
+            {
+                float3 attenuation = 1.0f;
+                bool isVisible = IsLightVisibleFromPoint(threadIndex, groupThreadIndex, accelStruct, g_AccelStructInstanceList, SHADOW_RAY_VIS_MASK, worldPosition, rngState, dimsOffset, light, true, attenuation);
+                dimsOffset += 3; // 2 dimensions for sampling the light, 1 dimension for jittering the shadow ray
+                if (isVisible)
+                {
+                    g_Occlusion[outOcclusionValueIdx] = 1.0f / g_SampleCount;
+                }
+                else
+                {
+                    g_Occlusion[outOcclusionValueIdx] = 0.0f;
+                }
+            }
+            else
+            {
+                g_Occlusion[outOcclusionValueIdx] = 0.0f;
+            }
+        }
+        else
+        {
+            g_Occlusion[outOcclusionValueIdx] = 0.0f;
+        }
+    }
+}

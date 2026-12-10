@@ -1,0 +1,216 @@
+#pragma kernel MarchLow March=MarchLow CONTACT_SHADOWS_SAMPLE_COUNT=16 CONTACT_SHADOWS_READ_COUNT=2
+#pragma kernel MarchMedium March=MarchMedium CONTACT_SHADOWS_SAMPLE_COUNT=32 CONTACT_SHADOWS_READ_COUNT=2
+#pragma kernel MarchHigh March=MarchHigh CONTACT_SHADOWS_SAMPLE_COUNT=64 CONTACT_SHADOWS_READ_COUNT=2
+#pragma kernel MarchUltra March=MarchUltra CONTACT_SHADOWS_SAMPLE_COUNT=128 CONTACT_SHADOWS_READ_COUNT=3
+
+#pragma multi_compile_local _ CONTACT_SHADOWS_SKIP_SHADOWED CONTACT_SHADOWS_SKIP_SHADOWED_FADED
+#pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_ANY
+
+#include "ContactShadowsMarch.hlsl"
+
+#if CONTACT_SHADOWS_SAMPLE_COUNT >= 32
+    #define CONTACT_SHADOWS_FADE_SAMPLES 8
+#else
+    #define CONTACT_SHADOWS_FADE_SAMPLES 4
+#endif
+
+Texture2D<float> _ContactShadowsDepthTexture;
+// OpenGL ES and WebGPU do not guarantee single-channel 8-bit images in compute, so they use a 32-bit float texture.
+#if defined(SHADER_API_GLES3) || defined(SHADER_API_WEBGPU)
+RWTexture2D<float> _ContactShadowsVisibilityTexture;
+#else
+RWTexture2D<unorm float> _ContactShadowsVisibilityTexture;
+#endif
+
+// xy: light position in pixels, z: light NDC depth, w: sign of the projected light w
+float4 _ContactShadowsLightCoordinate;
+// x: surface thickness, z: edge sharpness, w: self-shadowing tolerance
+float4 _ContactShadowsParams;
+// xy: size in pixels, zw: reciprocal size
+float4 _ContactShadowsScreenSize;
+int _ContactShadowsAxis;
+int _ContactShadowsMajorStart;
+
+Texture2D<float4> _ContactShadowsShadowmapTexture;
+// x: shadow value at or below which a receiver is skipped (1 - opacity, or less for the debug view), y: depth margin,
+// zw: shadow distance fade scale and bias
+float4 _ContactShadowsSkipParams;
+float4x4 _ContactShadowsInvProjection;
+
+groupshared float gs_depthSlopes[CONTACT_SHADOWS_READ_COUNT * CONTACT_SHADOWS_WAVE_SIZE];
+groupshared uint gs_anyLaneActive;
+
+// Each group marches one CONTACT_SHADOWS_WAVE_SIZE pixel segment of a ray, and its lanes share the depth slopes through groupshared memory.
+[numthreads(CONTACT_SHADOWS_WAVE_SIZE, 1, 1)]
+void March(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
+{
+    uint lane = groupThreadId.x;
+    float4 lightCoordinate = _ContactShadowsLightCoordinate;
+    float lightSign = lightCoordinate.w;
+    float lightDepth = CONTACT_SHADOWS_DEPTH_FROM_CLIP(lightCoordinate.z);
+    int axis = _ContactShadowsAxis;
+
+    bool xMajor = axis <= 1;
+    bool positiveMajor = axis == 0 || axis == 2;
+    float lightMajor = xMajor ? lightCoordinate.x : lightCoordinate.y;
+    float lightMinor = xMajor ? lightCoordinate.y : lightCoordinate.x;
+    int majorSize = (int)(xMajor ? _ContactShadowsScreenSize.x : _ContactShadowsScreenSize.y);
+    int minorSize = (int)(xMajor ? _ContactShadowsScreenSize.y : _ContactShadowsScreenSize.x);
+
+    int segmentStart = _ContactShadowsMajorStart + (int)groupId.z * CONTACT_SHADOWS_WAVE_SIZE;
+    int segmentEnd = segmentStart + CONTACT_SHADOWS_WAVE_SIZE - 1;
+
+    float toMinorStart = 0.0 - lightMinor;
+    float toMinorEnd = (float)(minorSize - 1) - lightMinor;
+    float minSlope = clamp(toMinorStart < 0.0 ? toMinorStart / (float)segmentStart : toMinorStart / (float)segmentEnd, -1.0, 1.0);
+    float maxSlope = clamp(toMinorEnd > 0.0 ? toMinorEnd / (float)segmentStart : toMinorEnd / (float)segmentEnd, -1.0, 1.0);
+    // One extra ray on each side covers the pixels that float rounding of the range leaves out when the light is far off screen.
+    int firstRay = (int)floor(minSlope * (float)segmentEnd + lightMinor - 0.5) - 1;
+    int lastRay = (int)ceil(maxSlope * (float)segmentEnd + lightMinor - 0.5) + 1;
+
+    int ray = firstRay + (int)groupId.y * CONTACT_SHADOWS_WAVE_SIZE + (int)groupId.x;
+    if (ray > lastRay)
+        return;
+
+    float rayCenter = (float)ray + 0.5;
+    float selfShadowingTolerance = _ContactShadowsParams.w;
+
+    int distance = lightSign > 0.0 ? segmentEnd - (int)lane : segmentStart + (int)lane;
+    int majorPixel = positiveMajor ? (int)floor(lightMajor) + distance : (int)ceil(lightMajor) - distance;
+    int minorPixel = ray + (int)floor(GetContactShadowsRayOffset(rayCenter, lightMinor, distance, segmentEnd));
+    bool inBounds = majorPixel >= 0 && majorPixel < majorSize && minorPixel >= 0 && minorPixel < minorSize;
+
+    int2 pixel = xMajor ? int2(majorPixel, minorPixel) : int2(minorPixel, majorPixel);
+
+    // Only the wedge that matches this dispatch's axis writes the pixel, so no two dispatches write the same pixel.
+    float deltaX = (float)pixel.x - lightCoordinate.x;
+    float deltaY = (float)pixel.y - lightCoordinate.y;
+    float absDeltaX = abs(deltaX);
+    float absDeltaY = abs(deltaY);
+    bool inWedge =
+        axis == 0 ? deltaX > 0.0 && deltaX >= absDeltaY :
+        axis == 1 ? deltaX < 0.0 && -deltaX >= absDeltaY :
+        axis == 2 ? deltaY > 0.0 && deltaY > absDeltaX :
+                    deltaY < 0.0 && -deltaY > absDeltaX;
+    bool wedgePixel = inBounds && inWedge;
+
+    float receiverDepth = wedgePixel
+        ? LoadContactShadowsDepth(_ContactShadowsDepthTexture, xMajor, majorPixel, minorPixel, majorSize, minorSize)
+        : UNITY_RAW_FAR_CLIP_VALUE;
+
+    bool isActive = wedgePixel && !CONTACT_SHADOWS_IS_SKY(receiverDepth);
+
+#if defined(CONTACT_SHADOWS_SKIP_SHADOWED) || defined(CONTACT_SHADOWS_SKIP_SHADOWED_FADED)
+    int2 clampedPixel = clamp(pixel, int2(0, 0), int2(_ContactShadowsScreenSize.xy) - 1);
+    float realtimeShadow = _ContactShadowsShadowmapTexture[clampedPixel].r;
+    #if defined(CONTACT_SHADOWS_SKIP_SHADOWED_FADED)
+    // Match the shadow distance fade that the fold applies, using a conservative distance so a skip never changes the result.
+    float2 receiverUV = ((float2)clampedPixel + 0.5) * _ContactShadowsScreenSize.zw;
+    float3 positionVS = ComputeViewSpacePosition(receiverUV, CONTACT_SHADOWS_CLIP_FROM_DEPTH(receiverDepth), _ContactShadowsInvProjection);
+    // Offsets change eye depth, and an eye depth change d moves a point's distance from the camera by at most d * length / |z|.
+    float viewDistance = length(positionVS) * (1.0 + _ContactShadowsSkipParams.y / max(abs(positionVS.z), 1e-6));
+    float shadowFade = saturate(viewDistance * viewDistance * _ContactShadowsSkipParams.z + _ContactShadowsSkipParams.w);
+    realtimeShadow = lerp(realtimeShadow, 1.0, shadowFade);
+    #endif
+    // Receivers that the shadow map already darkens at least this much cannot get darker.
+    bool skipped = isActive && realtimeShadow <= _ContactShadowsSkipParams.x;
+    isActive = isActive && !skipped;
+#endif
+
+    // Idle groups skip the work but still reach every barrier, since WebGPU only allows barriers in control flow that is uniform across the group.
+    bool groupActive;
+#if defined(UNITY_HW_SUPPORTS_WAVE)
+    if (WaveGetLaneCount() == CONTACT_SHADOWS_WAVE_SIZE)
+    {
+        groupActive = WaveActiveAnyTrue(isActive);
+    }
+    else
+#endif
+    {
+        // Active lanes write this group's tag, so one barrier is enough. Clearing a flag first needs a second barrier, which fails to
+        // compile for Vulkan and WebGPU here.
+        // The variable starts with whatever an earlier group left, so a matching stale tag only makes an idle group march for nothing.
+        uint groupTag = ((groupId.z * 1024u + groupId.y) * (uint)CONTACT_SHADOWS_WAVE_SIZE + groupId.x) * 4u + (uint)axis + 1u;
+        if (isActive)
+            gs_anyLaneActive = groupTag;
+        GroupMemoryBarrierWithGroupSync();
+        groupActive = gs_anyLaneActive == groupTag;
+    }
+
+    float filteredReceiverDepth = 0.0;
+    if (groupActive)
+    {
+        [unroll]
+        for (int i = 0; i < CONTACT_SHADOWS_READ_COUNT; i++)
+        {
+            int slopeIndex = i * CONTACT_SHADOWS_WAVE_SIZE + (int)lane;
+            int sampleDistance = lightSign > 0.0 ? segmentEnd - slopeIndex : segmentStart + slopeIndex;
+            float depthSlope;
+            float sampleDepth = SampleContactShadowsDepth(_ContactShadowsDepthTexture, sampleDistance, ray, rayCenter, segmentEnd, lightMajor,
+                lightMinor, positiveMajor, xMajor, majorSize, minorSize, selfShadowingTolerance, lightDepth, depthSlope);
+            gs_depthSlopes[slopeIndex] = depthSlope;
+            if (i == 0)
+                filteredReceiverDepth = sampleDepth;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // A light that projects exactly onto a pixel leaves it out of every wedge, so the first group writes it.
+    if (all(groupId == 0u) && lane == 0u)
+    {
+        int2 lightPixel = int2(lightCoordinate.xy);
+        if (all(lightCoordinate.xy == (float2)lightPixel) && all(lightPixel >= 0) && all(lightPixel < int2(_ContactShadowsScreenSize.xy)))
+            _ContactShadowsVisibilityTexture[lightPixel] = 1.0;
+    }
+
+    // Rays are less than a pixel apart before the segment end, so only the first ray that lands on a pixel writes it.
+    int previousMinorPixel = ray - 1 + (int)floor(GetContactShadowsRayOffset(rayCenter - 1.0, lightMinor, distance, segmentEnd));
+    bool firstRayOnPixel = ray == firstRay || previousMinorPixel != minorPixel;
+
+    // Every lane above fills its share of the depth slopes, so only now drop the lanes that do not write their pixel.
+    if (!wedgePixel || !firstRayOnPixel)
+        return;
+
+    // Sky and skipped receivers get no contact shadow. Writing every pixel of the wedge removes the need for a clear. With a render
+    // graph clear, some contact shadows went missing on Adreno OpenGL ES.
+    if (!isActive || CONTACT_SHADOWS_IS_SKY(filteredReceiverDepth))
+    {
+        _ContactShadowsVisibilityTexture[pixel] = 1.0;
+        return;
+    }
+
+    float surfaceThickness = max(_ContactShadowsParams.x, 1e-8);
+    float edgeSharpness = max(_ContactShadowsParams.z, 1.0);
+
+    float distanceBias = -lightSign;
+    float depthRange = max(abs(UNITY_RAW_FAR_CLIP_VALUE - filteredReceiverDepth), 1e-20);
+    float depthScale = min((float)distance + distanceBias, 1.0 / surfaceThickness) * (float)distance / depthRange;
+    float receiverSlope = (filteredReceiverDepth - lightDepth) / (float)distance * depthScale - CONTACT_SHADOWS_Z_SIGN;
+
+    int firstSample = (int)lane + 1;
+    float hardShadow = 1.0;
+    float4 softShadow = 1.0;
+
+    int s;
+    [unroll]
+    for (s = 0; s < 4; s++)
+        hardShadow = min(hardShadow, abs(receiverSlope - gs_depthSlopes[firstSample + s] * depthScale));
+
+    [unroll]
+    for (s = 4; s < CONTACT_SHADOWS_SAMPLE_COUNT - CONTACT_SHADOWS_FADE_SAMPLES; s++)
+        softShadow[s & 3] = min(softShadow[s & 3], abs(receiverSlope - gs_depthSlopes[firstSample + s] * depthScale));
+
+    [unroll]
+    for (s = CONTACT_SHADOWS_SAMPLE_COUNT - CONTACT_SHADOWS_FADE_SAMPLES; s < CONTACT_SHADOWS_SAMPLE_COUNT; s++)
+    {
+        float tailFade = (float)(s + 1 - (CONTACT_SHADOWS_SAMPLE_COUNT - CONTACT_SHADOWS_FADE_SAMPLES))
+            / (float)(CONTACT_SHADOWS_FADE_SAMPLES + 1) * 0.75;
+        float occlusion = abs(receiverSlope - gs_depthSlopes[firstSample + s] * depthScale);
+        softShadow[s & 3] = min(softShadow[s & 3], occlusion + tailFade);
+    }
+
+    softShadow = saturate(softShadow * edgeSharpness + (1.0 - edgeSharpness));
+    hardShadow = saturate(hardShadow * edgeSharpness + (1.0 - edgeSharpness));
+    float visibility = min(hardShadow, dot(softShadow, 0.25));
+    _ContactShadowsVisibilityTexture[pixel] = visibility;
+}

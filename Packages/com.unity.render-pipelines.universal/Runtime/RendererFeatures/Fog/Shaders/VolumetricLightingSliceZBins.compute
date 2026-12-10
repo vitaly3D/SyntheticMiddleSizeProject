@@ -1,0 +1,63 @@
+#define _CLUSTER_LIGHT_LOOP
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
+
+#pragma kernel UnionSliceZBins
+
+#define GROUP_SIZE 64
+
+CBUFFER_START(VolumetricLightingSliceZBinsConstants)
+    float4 _DepthDecodingParams;
+    uint   _FogColumnNumKnots;
+    float  _FogColumnRcpNumKnots;
+CBUFFER_END
+
+// Store 1 + URP_FP_WORDS_PER_TILE words per fog slice: a light index range header, then the light mask words.
+RWStructuredBuffer<uint> _SliceZBins;
+
+// Merge the Forward+ Z-bins that each fog slice overlaps, so the fog lighting kernel reads one entry per slice.
+// Thread x picks the slice, thread y picks the output word: 0 for the header, 1 + i for light mask word i.
+[numthreads(GROUP_SIZE, 1, 1)]
+void UnionSliceZBins(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint slice = dispatchThreadId.x;
+    if (slice > _FogColumnNumKnots)
+        return;
+
+    // Treat the extra slice past the last one as the whole column.
+    float2 sliceFraction = slice == _FogColumnNumKnots ? float2(0, 1) : float2(slice, slice + 1) * _FogColumnRcpNumKnots;
+    float2 sliceViewZ = float2(
+        DecodeLogarithmicDepthGeneralized(sliceFraction.x, _DepthDecodingParams),
+        DecodeLogarithmicDepthGeneralized(sliceFraction.y, _DepthDecodingParams));
+    // Convert the slice's view depth range to a Forward+ Z-bin range.
+    float2 binCoord = (IsPerspectiveProjection() ? log2(sliceViewZ) : sliceViewZ) * URP_FP_ZBIN_SCALE + URP_FP_ZBIN_OFFSET;
+    uint2 binRange = min((uint2)max(binCoord, 0), URP_FP_ZBIN_COUNT - 1);
+    // Step over a Forward+ Z-bin: a light header, a reflection probe header, then the mask words.
+    uint zBinStride = 2 + URP_FP_WORDS_PER_TILE;
+
+    uint word = dispatchThreadId.y;
+    uint unioned;
+    if (word == 0)
+    {
+        // Widen the min and max light index to cover every bin.
+        uint minIndex = 0xFFFF;
+        uint maxIndex = 0;
+        for (uint bin = binRange.x; bin <= binRange.y; bin++)
+        {
+            uint header = LoadZBin(bin * zBinStride);
+            minIndex = min(minIndex, header & 0xFFFF);
+            maxIndex = max(maxIndex, header >> 16);
+        }
+        unioned = minIndex | (maxIndex << 16);
+    }
+    else
+    {
+        // OR light mask word (word - 1) of every bin, which sits after the bin's two headers.
+        unioned = 0;
+        for (uint bin = binRange.x; bin <= binRange.y; bin++)
+            unioned |= LoadZBin(bin * zBinStride + 1 + word);
+    }
+    _SliceZBins[slice * (1 + URP_FP_WORDS_PER_TILE) + word] = unioned;
+}

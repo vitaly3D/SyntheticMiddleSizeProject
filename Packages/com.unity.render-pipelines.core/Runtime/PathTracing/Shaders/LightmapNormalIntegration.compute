@@ -1,0 +1,34 @@
+#pragma use_dxc dx12
+#pragma only_renderers d3d11 vulkan metal glcore
+#pragma multi_compile _ TERRAIN_RAY_MARCHING_ENABLED
+#pragma kernel AccumulateCompute Accumulate=AccumulateCompute UNIFIED_RT_BACKEND_COMPUTE
+#pragma kernel AccumulateHardware Accumulate=AccumulateHardware UNIFIED_RT_BACKEND_HARDWARE
+#pragma require inlineraytracing : UNIFIED_RT_BACKEND_HARDWARE
+
+#define UNIFIED_RT_GROUP_SIZE_X 64
+#define UNIFIED_RT_GROUP_SIZE_Y 1
+
+#include "PathTracing.hlsl"
+#include "LightmapIntegrationHelpers.hlsl"
+
+int g_SampleOffset;
+float g_PushOff;
+RWStructuredBuffer<float4> g_ExpandedOutput;
+float g_AOMaxDistance;
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, 1, 1)]
+void Accumulate(uint threadIndex : SV_DispatchThreadID, uint groupThreadIndex : SV_GroupIndex)
+{
+    if (threadIndex >= GetExpandedSampleCount())
+        return;
+
+    float3 worldPosition = 0.f;
+    float3 worldNormal = 0.f;
+    float3 worldFaceNormal = 0.f;
+    uint localSampleOffset = 0;
+    uint2 instanceTexelPos = 0;
+    const bool gotSample = GetExpandedSample(threadIndex, localSampleOffset, instanceTexelPos, worldPosition, worldNormal, worldFaceNormal);
+    if (!gotSample)
+        return;
+    g_ExpandedOutput[threadIndex] = float4(worldNormal, 1.0f);
+}

@@ -1,0 +1,24 @@
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("UniversalGraphicsTests")]
+[assembly: InternalsVisibleTo("Universal2DGraphicsTests")]
+[assembly: InternalsVisibleTo("Universal2DEditorTests")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.2D.Runtime")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.Editor")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.Editor.Tests")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.Runtime.Tests")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.SurfaceCache.Tests")]
+#if URP_SHADOW_CACHING
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.ShadowMapCache.Tests")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Universal.ShadowMapCache.XR.Tests")]
+#endif
+[assembly: InternalsVisibleTo("Unity.Entities.Graphics")]
+[assembly: InternalsVisibleTo("Unity.Entities.Graphics.Tests")]
+[assembly: InternalsVisibleTo("Unity.Entities.Graphics.PerformanceTests")]
+[assembly: InternalsVisibleTo("Unity.Entities.Graphics.SurfaceCache.Tests")]
+[assembly: InternalsVisibleTo("Unity.GraphicTests.Performance.Universal.Runtime")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Multiple_SRP.RuntimeTests")]
+[assembly: InternalsVisibleTo("Unity.RenderPipelines.Multiple_SRP.EditorTests")]
+[assembly: InternalsVisibleTo("SRPSmoke.Editor.Tests")]
+[assembly: InternalsVisibleTo("UniversalEditorTests")]
+[assembly: InternalsVisibleTo("UniversalLightingRuntimeTests")]

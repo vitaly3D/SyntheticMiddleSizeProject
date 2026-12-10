@@ -1,0 +1,19 @@
+{
+    "name": "Unity.RenderPipelines.Core.ShadowMapCache.Runtime",
+    "rootNamespace": "",
+    "references": [
+        "GUID:df380645f10b7bc4b97d4f5eb6303d95",
+        "GUID:65f885ff41204234be23cc2446e7bb85"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "URP_SHADOW_CACHING"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

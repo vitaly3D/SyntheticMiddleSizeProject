@@ -1,0 +1,8 @@
+default:
+  area: SRP Settings
+
+surface-cache:
+  when:
+    path:
+      - ^.*SurfaceCache.*$
+  area: Lighting

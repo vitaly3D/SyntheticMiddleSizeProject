@@ -1,0 +1,72 @@
+// Converts the main light's cascaded shadow atlas into 4-moment shadow maps
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Shadow/ShadowMoments.hlsl"
+
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
+
+#pragma kernel ConvertShadowmapToMoments
+
+#define GROUP_SIZE 8
+
+TEXTURE2D_FLOAT(_MainLightShadowmapDepth);
+SAMPLER(sampler_PointClamp);
+RW_TEXTURE2D_ARRAY(float4, _MainShadowMoments);
+
+CBUFFER_START(MainShadowMomentsConstants)
+    float4 _CascadeAtlasRects[4]; // xy = cascade tile offset in atlas texels, z = tile resolution
+    uint   _MomentsResolution;
+    uint   _TexelsPerMoment; // atlas texels per moment texel, per axis
+CBUFFER_END
+
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void ConvertShadowmapToMoments(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    if (dispatchThreadId.x >= _MomentsResolution || dispatchThreadId.y >= _MomentsResolution)
+        return;
+
+    uint3 rect = (uint3)_CascadeAtlasRects[dispatchThreadId.z].xyz;
+    uint2 blockStart = dispatchThreadId.xy * _TexelsPerMoment;
+
+    float4 moments = 0;
+    if ((_TexelsPerMoment & 1) == 0)
+    {
+        uint2 atlasSize;
+        _MainLightShadowmapDepth.GetDimensions(atlasSize.x, atlasSize.y);
+        float2 invAtlasSize = rcp((float2)atlasSize);
+        uint2 quadMax = rect.z - 2;
+
+        [loop] for (uint y = 0; y < _TexelsPerMoment; y += 2)
+        {
+            [loop] for (uint x = 0; x < _TexelsPerMoment; x += 2)
+            {
+                uint2 quad = rect.xy + min(blockStart + uint2(x, y), quadMax);
+                float4 depths = GATHER_RED_TEXTURE2D(_MainLightShadowmapDepth, sampler_PointClamp, (quad + 1) * invAtlasSize);
+            #if UNITY_REVERSED_Z
+                depths = 1 - depths;
+            #endif
+                float4 dsq = depths * depths;
+                moments += float4(dot(depths, 1), dot(dsq, 1), dot(depths * dsq, 1), dot(dsq * dsq, 1));
+            }
+        }
+    }
+    else
+    {
+        uint2 tileMax = rect.z - 1;
+
+        [loop] for (uint y = 0; y < _TexelsPerMoment; y++)
+        {
+            [loop] for (uint x = 0; x < _TexelsPerMoment; x++)
+            {
+                uint2 texel = rect.xy + min(blockStart + uint2(x, y), tileMax);
+                float depth = LOAD_TEXTURE2D(_MainLightShadowmapDepth, texel).r;
+            #if UNITY_REVERSED_Z
+                depth = 1 - depth;
+            #endif
+                float dsq = depth * depth;
+                moments += float4(depth, dsq, depth * dsq, dsq * dsq);
+            }
+        }
+    }
+
+    _MainShadowMoments[dispatchThreadId] = ShadowMoments_Encode16MSMFromMoments(moments * rcp((float)(_TexelsPerMoment * _TexelsPerMoment)));
+}

@@ -1,0 +1,156 @@
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/TextureXR.hlsl"
+
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
+
+#pragma kernel ComputeMinMaxZ MIN_MAX_Z_DOWNSAMPLE
+#pragma kernel ComputeColumnMinMaxZ COLUMN_MIN_MAX_Z
+
+#pragma multi_compile_local _ DISABLE_TEXTURE2D_X_ARRAY
+
+CBUFFER_START(MinMaxZConstants)
+float4 _ZBufferParams;
+float4 _DepthEncodingParams; // the fog volume's log depth encoding
+float2 _MinMaxZPixelsPerColumn; // screen pixels per column
+uint   _FogColumnNumKnots;
+CBUFFER_END
+
+TEXTURE2D_X_FLOAT(_CameraDepthTexture);
+
+#define SKY_DEPTH 1e10f
+
+#if defined(MIN_MAX_Z_DOWNSAMPLE)
+
+#define GROUP_SIZE 8
+
+#ifndef PLATFORM_SUPPORTS_WAVE_INTRINSICS
+groupshared float3 gs_depthRange[GROUP_SIZE * GROUP_SIZE];
+#endif
+
+RW_TEXTURE2D_X(float2, _OutputTexture);
+
+// The opaque depth range in xy, and whether there is sky, in z
+float3 GetDepthToDownsample(uint2 pixCoord)
+{
+    float deviceDepth = LOAD_TEXTURE2D_X(_CameraDepthTexture, pixCoord).r;
+    float linearDepth = LinearEyeDepth(deviceDepth, _ZBufferParams);
+    return deviceDepth == UNITY_RAW_FAR_CLIP_VALUE ? float3(SKY_DEPTH, -1, 1) : float3(linearDepth, linearDepth, 0);
+}
+
+float3 ParallelReduction(uint threadIdx, float3 depthRange)
+{
+#ifdef PLATFORM_SUPPORTS_WAVE_INTRINSICS
+    return float3(WaveActiveMin(depthRange.x), WaveActiveMax(depthRange.y), WaveActiveMax(depthRange.z));
+#else
+    gs_depthRange[threadIdx] = depthRange;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    UNITY_UNROLL
+    for (uint s = (GROUP_SIZE * GROUP_SIZE) / 2u; s > 0u; s >>= 1u)
+    {
+        if (threadIdx < s)
+        {
+            gs_depthRange[threadIdx] = float3(
+                min(gs_depthRange[threadIdx].x, gs_depthRange[threadIdx + s].x),
+                max(gs_depthRange[threadIdx].yz, gs_depthRange[threadIdx + s].yz));
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+    return gs_depthRange[0];
+#endif
+}
+
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void ComputeMinMaxZ(uint3 dispatchThreadId : SV_DispatchThreadID, uint2 groupThreadId : SV_GroupThreadID, uint3 groupID : SV_GroupID)
+{
+    UNITY_XR_ASSIGN_VIEW_INDEX(dispatchThreadId.z);
+
+    uint threadIdx = groupThreadId.y * GROUP_SIZE + groupThreadId.x;
+
+    uint2 depthSize;
+    GET_TEXTURE2D_X_SIZE(_CameraDepthTexture, depthSize.x, depthSize.y);
+
+    float3 depthRange = float3(SKY_DEPTH, -1, 0);
+    if (all(dispatchThreadId.xy < depthSize))
+        depthRange = GetDepthToDownsample(dispatchThreadId.xy);
+
+    depthRange = ParallelReduction(threadIdx, depthRange);
+
+    if (threadIdx == 0)
+    {
+        // Whether there is sky goes in the sign of the nearest depth, which is otherwise positive
+        _OutputTexture[COORD_TEXTURE2D_X(groupID.xy)] = float2(depthRange.z > 0 ? -depthRange.x : depthRange.x, depthRange.y);
+    }
+}
+
+#elif defined(COLUMN_MIN_MAX_Z)
+
+TEXTURE2D_X(_InputTexture);
+RW_TEXTURE2D_X(float4, _OutputTexture);
+
+[numthreads(8, 8, 1)]
+void ComputeColumnMinMaxZ(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    UNITY_XR_ASSIGN_VIEW_INDEX(dispatchThreadId.z);
+
+    uint2 dstSize;
+    GET_TEXTURE2D_X_SIZE(_OutputTexture, dstSize.x, dstSize.y);
+    if (any(dispatchThreadId.xy >= dstSize))
+        return;
+
+    uint2 srcSize;
+    GET_TEXTURE2D_X_SIZE(_InputTexture, srcSize.x, srcSize.y);
+
+    // The 8x8 blocks holding the pixels whose centres fall within the column
+    uint2 lo = (uint2)ceil(dispatchThreadId.xy * _MinMaxZPixelsPerColumn - 0.5) / 8u;
+    uint2 hi = min((max((uint2)ceil((dispatchThreadId.xy + 1) * _MinMaxZPixelsPerColumn - 0.5), 1u) - 1u) / 8u, srcSize - 1u);
+
+    float2 depthRange = float2(SKY_DEPTH, -1);
+    bool hasSky = false;
+    for (uint y = lo.y; y <= hi.y; ++y)
+    {
+        for (uint x = lo.x; x <= hi.x; ++x)
+        {
+            float2 blockRange = _InputTexture[COORD_TEXTURE2D_X(uint2(x, y))].xy;
+            hasSky = hasSky || blockRange.x < 0;
+            depthRange = float2(min(depthRange.x, abs(blockRange.x)), max(depthRange.y, blockRange.y));
+        }
+    }
+
+    // Extend columns with no opaque geometry all the way to the sky
+    float maxDepth = depthRange.y > 0 ? depthRange.y : SKY_DEPTH;
+    float minDepth = min(depthRange.x, maxDepth);
+    float logDepthMax = EncodeLogarithmicDepthGeneralized(maxDepth, _DepthEncodingParams);
+    bool endsAtInfinity = hasSky || logDepthMax >= 1;
+    logDepthMax = saturate(logDepthMax);
+    float logDepthMin = clamp(EncodeLogarithmicDepthGeneralized(minDepth, _DepthEncodingParams), 0, logDepthMax);
+    float logDepthEnd = endsAtInfinity ? 1 : logDepthMax;
+
+    // Reserve the final knot for infinity in columns that see the sky
+    uint lastKnot = endsAtInfinity ? _FogColumnNumKnots - 1 : _FogColumnNumKnots;
+
+    // Split the knots into three segments: in front of the opaque range, within it, and behind it
+    float columnKnotsPerLogDepth = lastKnot * rcp(max(logDepthEnd, FLT_EPS));
+    uint maxKnot = clamp((uint)ceil(logDepthMax * columnKnotsPerLogDepth), 1u, lastKnot);
+    uint minKnot = clamp((uint)ceil(logDepthMin * columnKnotsPerLogDepth), 1u, maxKnot);
+
+    // Keep at least one knot within a non-empty opaque range, or failing that put the shared knot at its far end
+    if (minDepth < maxDepth)
+        minKnot = min(minKnot, max(maxKnot, 2u) - 1);
+    if (minKnot == maxKnot)
+        logDepthMin = logDepthMax;
+
+    // Compute each segment's knots per log depth, borrowing a neighbour's for an empty segment
+    float frontKnotsPerLogDepth = minKnot * rcp(max(logDepthMin, FLT_EPS));
+    float behindKnotsPerLogDepth = lastKnot > maxKnot ? (lastKnot - maxKnot) * rcp(max(logDepthEnd - logDepthMax, FLT_EPS)) : 0;
+    float opaqueKnotsPerLogDepth = maxKnot > minKnot ? (maxKnot - minKnot) * rcp(max(logDepthMax - logDepthMin, FLT_EPS)) : (lastKnot > maxKnot ? behindKnotsPerLogDepth : frontKnotsPerLogDepth);
+    if (lastKnot == maxKnot)
+        behindKnotsPerLogDepth = opaqueKnotsPerLogDepth;
+
+    // Pack the segment knot counts into 8 bits each of w
+    _OutputTexture[COORD_TEXTURE2D_X(dispatchThreadId.xy)] = float4(frontKnotsPerLogDepth, opaqueKnotsPerLogDepth, behindKnotsPerLogDepth, (minKnot - 1) | ((maxKnot - minKnot) << 8) | ((lastKnot - maxKnot) << 16));
+}
+
+#endif

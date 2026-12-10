@@ -1,0 +1,163 @@
+
+#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/LODCrossFade.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/Shaders/Utils/ReceiveShadows.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/Editor/ShaderGraph/Includes/BackFaceNormal.hlsl"
+
+void InitializeInputData(Varyings input, SurfaceDescription surfaceDescription, out InputData inputData, bool isSurfaceTypeTransparent)
+{
+    inputData = (InputData)0;
+
+    inputData.positionWS = input.positionWS;
+    inputData.positionCS = input.positionCS;
+
+    #ifdef _NORMALMAP
+        // ApplyBackFaceNormal turned Lit back faces: Mirror keeps tangent and bitangent, Flip negates both.
+        float crossSign = (input.tangentWS.w > 0.0 ? 1.0 : -1.0) * GetOddNegativeScale();
+        float3 bitangent = crossSign * cross(input.normalWS.xyz, input.tangentWS.xyz);
+
+        inputData.tangentToWorld = half3x3(input.tangentWS.xyz, bitangent.xyz, input.normalWS.xyz);
+        #if _NORMAL_DROPOFF_TS
+            inputData.normalWS = TransformTangentToWorld(surfaceDescription.NormalTS, inputData.tangentToWorld);
+        #elif _NORMAL_DROPOFF_OS
+            inputData.normalWS = TransformObjectToWorldNormal(surfaceDescription.NormalOS);
+        #elif _NORMAL_DROPOFF_WS
+            inputData.normalWS = surfaceDescription.NormalWS;
+        #endif
+    #else
+        inputData.normalWS = input.normalWS;
+    #endif
+    inputData.normalWS = NormalizeNormalPerPixel(inputData.normalWS);
+    inputData.viewDirectionWS = GetWorldSpaceNormalizeViewDir(input.positionWS);
+
+    inputData.shadowCoord = MainLightShadowsAvailable() ? TransformWorldToShadowCoord(inputData.positionWS, isSurfaceTypeTransparent, input.normalWS) : float4(0, 0, 0, 0);
+
+    inputData.vertexLighting = input.fogFactorAndVertexLight.yzw;
+
+    inputData.normalizedScreenSpaceUV = GetNormalizedScreenSpaceUV(input.positionCS);
+
+    #if defined(DEBUG_DISPLAY)
+    #if USE_LIGHTMAP_UV_INTERPOLATOR
+    inputData.staticLightmapUV = input.staticLightmapUV;
+    #endif
+    #if USE_VERTEX_SH_INTERPOLATOR
+    inputData.vertexSH = input.sh;
+    #endif
+    #if defined(USE_APV_PROBE_OCCLUSION)
+    inputData.probeOcclusion = input.probeOcclusion;
+    #endif
+    #endif
+
+    inputData.preExposureMultiplier = GetPreExposureMultiplier();
+}
+
+void InitializeBakedGIData(Varyings input, inout InputData inputData)
+{
+    GIParams giParams = (GIParams)0;
+
+    #if USE_LIGHTMAP_UV_INTERPOLATOR
+    giParams.staticLightmapUV = input.staticLightmapUV;
+    #endif
+    #if USE_VERTEX_SH_INTERPOLATOR
+    giParams.vertexSH = input.sh;
+    #endif
+    #ifdef USE_APV_PROBE_OCCLUSION
+    giParams.vertexProbeOcclusion = input.probeOcclusion;
+    #endif
+
+    giParams.positionWS = inputData.positionWS;
+    giParams.normalWS = inputData.normalWS;
+    giParams.viewDirWS = inputData.viewDirectionWS;
+    giParams.positionSS = inputData.positionCS.xy;
+
+    InitializeBakedGI(giParams, inputData.bakedGI, inputData.shadowMask);
+}
+
+PackedVaryings vert(Attributes input)
+{
+    Varyings output = (Varyings)0;
+    output = BuildVaryings(input);
+    PackedVaryings packedOutput = (PackedVaryings)0;
+    packedOutput = PackVaryings(output);
+    return packedOutput;
+}
+
+GBufferFragOutput frag(PackedVaryings packedInput)
+{
+    Varyings unpacked = UnpackVaryings(packedInput);
+    UNITY_SETUP_INSTANCE_ID(unpacked);
+    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(unpacked);
+
+    bool useBackFaceNormal = ShouldUseBackFaceNormal(IsFrontFaceFromVaryings(unpacked));
+    if (useBackFaceNormal)
+        ApplyBackFaceNormal(unpacked);
+
+    SurfaceDescription surfaceDescription = BuildSurfaceDescription(unpacked);
+
+    #if defined(_SURFACE_TYPE_TRANSPARENT)
+        bool isSurfaceTypeTransparent = true;
+    #else
+        bool isSurfaceTypeTransparent = false;
+    #endif
+
+    #if defined(_ALPHATEST_ON)
+        half alpha = surfaceDescription.Alpha;
+        clip(alpha - surfaceDescription.AlphaClipThreshold);
+    #elif _SURFACE_TYPE_TRANSPARENT
+        half alpha = surfaceDescription.Alpha;
+    #else
+        half alpha = 1;
+    #endif
+
+    LODFadeCrossFade(unpacked.positionCS);
+
+    InputData inputData;
+    InitializeInputData(unpacked, surfaceDescription, inputData, isSurfaceTypeTransparent);
+    #if _NORMAL_DROPOFF_OS || _NORMAL_DROPOFF_WS
+        if (useBackFaceNormal)
+            inputData.normalWS = OrientNormalToBackFace(inputData.normalWS, unpacked.normalWS);
+    #endif
+    #ifdef VARYINGS_NEED_TEXCOORD0
+        SETUP_DEBUG_TEXTURE_DATA(inputData, unpacked.texCoord0);
+    #else
+        SETUP_DEBUG_TEXTURE_DATA_NO_UV(inputData);
+    #endif
+
+    #ifdef _SPECULAR_SETUP
+        float3 specular = surfaceDescription.Specular;
+        float metallic = 1;
+        bool isSpecularSetup = true;
+    #else
+        float3 specular = 0;
+        float metallic = surfaceDescription.Metallic;
+        bool isSpecularSetup = false;
+    #endif
+
+#if defined(_DBUFFER)
+    if (!isSurfaceTypeTransparent)
+    {
+        if (isSpecularSetup)
+        {
+            ApplyDecalSpecular(unpacked.positionCS, surfaceDescription.BaseColor, specular, inputData.normalWS, surfaceDescription.Occlusion, surfaceDescription.Smoothness, useBackFaceNormal, unpacked.normalWS);
+        }
+        else
+        {
+            ApplyDecalMetallic(unpacked.positionCS, surfaceDescription.BaseColor, inputData.normalWS, metallic, surfaceDescription.Occlusion, surfaceDescription.Smoothness, useBackFaceNormal, unpacked.normalWS);
+        }
+    }
+#endif
+
+    InitializeBakedGIData(unpacked, inputData);
+
+    // in LitForwardPass GlobalIllumination (and temporarily LightingPhysicallyBased) are called inside UniversalFragmentPBR
+    // in Deferred rendering we store the sum of these values (and of emission as well) in the GBuffer
+    BRDFData brdfData;
+    InitializeBRDFData(surfaceDescription.BaseColor, metallic, specular, surfaceDescription.Smoothness, alpha, brdfData);
+
+    Light mainLight = GetMainLight(inputData.shadowCoord, inputData.positionWS, unpacked.normalWS, inputData.positionCS.xy, inputData.shadowMask, ReceiveShadows(), isSurfaceTypeTransparent);
+    MixRealtimeAndBakedGI(mainLight, inputData.normalWS, inputData.bakedGI);
+    URP_LIGHT_ACCUM3 color = GlobalIllumination(brdfData, (BRDFData)0, 0,
+                                            inputData.bakedGI, surfaceDescription.Occlusion, inputData.positionWS,
+                                            inputData.normalWS, inputData.viewDirectionWS, inputData.normalizedScreenSpaceUV);
+
+    return PackGBuffersBRDFData(brdfData, inputData, surfaceDescription.Smoothness, ClampExposed(inputData.preExposureMultiplier * (surfaceDescription.Emission + color)), surfaceDescription.Occlusion);
+}

@@ -1,0 +1,11 @@
+{
+  "name": "com.unity.collections",
+  "displayName": "Collections",
+  "version": "7.1.0",
+    "description": "Formerly, a C# collections library providing data structures that can be used in jobs, and optimized by Burst compiler. Now moved to an engine module, and only forwards to that.",
+  "keywords": [
+    "dots",
+    "collections",
+    "unity"
+  ]
+}

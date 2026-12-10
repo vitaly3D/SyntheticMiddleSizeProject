@@ -1,0 +1,183 @@
+#pragma use_dxc dx12
+#pragma only_renderers d3d11 vulkan metal glcore
+
+#pragma multi_compile _ LIGHT_SAMPLING_UNIFORM LIGHT_SAMPLING_RIS LIGHT_SAMPLING_ROUND_ROBIN
+#pragma multi_compile _ EMISSIVE_SAMPLING_LIGHT EMISSIVE_SAMPLING_BRDF EMISSIVE_SAMPLING_MIS
+#pragma multi_compile _ TERRAIN_RAY_MARCHING_ENABLED
+#pragma multi_compile _ TRANSMISSION_ENABLED
+#pragma kernel AccumulateCompute Accumulate=AccumulateCompute UNIFIED_RT_BACKEND_COMPUTE
+#pragma kernel AccumulateHardware Accumulate=AccumulateHardware UNIFIED_RT_BACKEND_HARDWARE
+#pragma require inlineraytracing : UNIFIED_RT_BACKEND_HARDWARE
+
+#define UNIFIED_RT_GROUP_SIZE_X 64
+#define UNIFIED_RT_GROUP_SIZE_Y 1
+#define UNIFIED_RT_LDS_STACK_SIZE 16
+
+#include "PathTracing.hlsl"
+#include "LightmapIntegrationHelpers.hlsl"
+
+int g_AccumulateDirectional;
+int g_SampleOffset;
+float g_PushOff;
+RWStructuredBuffer<float4> g_ExpandedOutput;
+RWStructuredBuffer<float4> g_ExpandedOutputDirectional;
+RWStructuredBuffer<uint> g_NextSampleIndex;
+
+// additional instance flags to deal with lightmap lods
+#define CURRENT_LOD_FOR_LIGHTMAP_INSTANCE 8u
+#define LOD_ZERO_FOR_LIGHTMAP_INSTANCE 16u
+#define CURRENT_LOD_FOR_LIGHTMAP_INSTANCE_SHADOW 32u
+#define LOD_ZERO_FOR_LIGHTMAP_INSTANCE_SHADOW 64u
+
+struct LightmapPathState
+{
+    PathIterator pathIter;
+    PathTracingSampler rngState;
+    float3 primaryRayDirection;
+    uint expandedSampleIdx;
+    bool useLodZero;
+    int bounceIndex;
+    int transparencyBounce;
+};
+
+bool StartLightmapPath(uint expandedSampleIdx, inout LightmapPathState state)
+{
+    float3 worldPosition = 0.f;
+    float3 worldNormal = 0.f;
+    float3 worldFaceNormal = 0.f;
+    uint localSampleOffset = 0;
+    uint2 instanceTexelPos = 0;
+    const bool gotSample = GetExpandedSample(expandedSampleIdx, localSampleOffset, instanceTexelPos, worldPosition, worldNormal, worldFaceNormal);
+    if (!gotSample)
+        return false;
+
+    // now sample irradiance with the gBuffer data
+    const uint sampleOffset = g_SampleOffset + localSampleOffset;
+    state.rngState.Init(instanceTexelPos, sampleOffset);
+    UnifiedRT::Ray ray;
+    ray.origin = OffsetRayOrigin(worldPosition, worldFaceNormal, g_PushOff);
+    ray.direction = CosineSample(state.rngState.GetSample2D(RAND_DIM_SURF_SCATTER), worldNormal);
+    ray.tMin = 0;
+    ray.tMax = Max_float();
+    state.rngState.NextBounce();
+
+    InitPathIterator(state.pathIter, ray);
+    state.primaryRayDirection = ray.direction;
+    state.expandedSampleIdx = expandedSampleIdx;
+
+    // LOD handling: Rays starting from the lightmapped object use an accel struct built with that same LOD level
+    state.useLodZero = false;
+
+    state.bounceIndex = 0;
+    state.transparencyBounce = 0;
+    return true;
+}
+
+bool ContinueLightmapPath(inout LightmapPathState state, uint threadIndex, uint groupThreadIndex, UnifiedRT::RayTracingAccelStruct accelStruct)
+{
+    // The first path segment is special for the indirect pass - we should not add radiance from the
+    // environment or emission, as these are already explicitly sampled in the direct pass.
+    bool isFirstPathSegment = state.bounceIndex == 0;
+
+    uint pathRayMask = RayMask(isFirstPathSegment) | (state.useLodZero ? LOD_ZERO_FOR_LIGHTMAP_INSTANCE : CURRENT_LOD_FOR_LIGHTMAP_INSTANCE);
+    uint traceResult = TraceBounceRay(state.pathIter, pathRayMask, threadIndex, groupThreadIndex, accelStruct, state.rngState);
+
+    if (traceResult == TRACE_HIT)
+    {
+        uint hitInstanceMask = UnifiedRT::GetInstance(state.pathIter.hitResult.instanceID).instanceMask;
+
+        // LOD handling: If the ray hits a surface that is not the current lightmap instance,
+        // then, for the rest of the path, we can replace it in the scene accel struct by one that using lod 0.
+        if (!(hitInstanceMask & CURRENT_LOD_FOR_LIGHTMAP_INSTANCE))
+        {
+            state.useLodZero = true;
+        }
+
+        uint shadowRayMask = ShadowRayMask() | (state.useLodZero ? LOD_ZERO_FOR_LIGHTMAP_INSTANCE_SHADOW : CURRENT_LOD_FOR_LIGHTMAP_INSTANCE_SHADOW);
+        if (!isFirstPathSegment)
+            AddEmissionRadiance(state.pathIter, accelStruct, g_AccelStructInstanceList, false);
+
+        // Check if we should do NEE, respecting the max bounce count
+        if (state.bounceIndex < g_BounceCount)
+            AddRadianceFromDirectIllumination(state.pathIter, shadowRayMask, threadIndex, groupThreadIndex, accelStruct, g_AccelStructInstanceList, state.rngState, false);
+    }
+
+    if (traceResult == TRACE_MISS)
+    {
+        if (!isFirstPathSegment)
+            AddEnvironmentRadiance(state.pathIter, false);
+        return false;
+    }
+
+    if (traceResult == TRACE_TRANSMISSION)
+    {
+        state.transparencyBounce++;
+        state.pathIter.ray.origin = state.pathIter.hitGeo.NextTransmissionRayOrigin();
+        state.pathIter.throughput *= state.pathIter.material.transmission;
+        state.rngState.NextBounce();
+        return state.transparencyBounce < MAX_TRANSMISSION_BOUNCES;
+    }
+
+    if (!Scatter(state.pathIter, state.rngState))
+        return false;
+
+    if (state.bounceIndex >= RUSSIAN_ROULETTE_MIN_BOUNCES)
+    {
+        float p = max(state.pathIter.throughput.x, max(state.pathIter.throughput.y, state.pathIter.throughput.z));
+        if (state.rngState.GetSample1D(RAND_DIM_RUSSIAN_ROULETTE) > p)
+            return false;
+        else
+            state.pathIter.throughput /= p;
+    }
+
+    state.rngState.NextBounce();
+    state.bounceIndex++;
+    return state.bounceIndex <= g_BounceCount;
+}
+
+void StoreLightmapSample(LightmapPathState state)
+{
+    float3 sampleRadiance = state.pathIter.radianceSample;
+
+    const float sampleLuminance = Luminance(sampleRadiance.xyz);
+    const float reciprocalProbabilityDensityMulipliedByCosine = PI;
+
+    // store new accumulated radiance
+    g_ExpandedOutput[state.expandedSampleIdx] += float4(sampleRadiance * reciprocalProbabilityDensityMulipliedByCosine, 1.0f);
+    // the cosine term from the PDF cancels with the cosine term for the integrand.
+    if (g_AccumulateDirectional > 0)
+        g_ExpandedOutputDirectional[state.expandedSampleIdx] += float4(normalize(state.primaryRayDirection), 1.f) * sampleLuminance;
+}
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, 1, 1)]
+void Accumulate(uint threadIndex : SV_DispatchThreadID, uint groupThreadIndex : SV_GroupIndex)
+{
+    const uint expandedSampleCount = GetExpandedSampleCount();
+    if (threadIndex >= expandedSampleCount)
+        return;
+
+    UnifiedRT::RayTracingAccelStruct accelStruct = UNIFIED_RT_GET_ACCEL_STRUCT(g_SceneAccelStruct);
+
+    LightmapPathState state = (LightmapPathState)0;
+    bool active = false;
+    while (true)
+    {
+        if (!active)
+        {
+            uint expandedSampleIdx;
+            InterlockedAdd(g_NextSampleIndex[0], 1, expandedSampleIdx);
+            if (expandedSampleIdx >= expandedSampleCount)
+                break;
+
+            active = StartLightmapPath(expandedSampleIdx, state);
+            if (!active)
+                continue;
+        }
+
+        if (!ContinueLightmapPath(state, threadIndex, groupThreadIndex, accelStruct))
+        {
+            StoreLightmapSample(state);
+            active = false;
+        }
+    }
+}

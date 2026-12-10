@@ -1,0 +1,19 @@
+.sg-interface-token .pill #node-border {
+    border-radius: 4px;
+}
+
+.sg-interface-token .pill #selection-border {
+    border-radius: 5px;
+}
+
+.sg-interface-token .pill.has-icon #contents > #top > #icon {
+    width: 12px;
+    height: 12px;
+    margin-left: 2px;
+    margin-right: 2px;
+}
+
+.sg-interface-token Port > #type,
+.sg-interface-token .pill #contents > #top > #title-label {
+    -unity-font-style: italic;
+}

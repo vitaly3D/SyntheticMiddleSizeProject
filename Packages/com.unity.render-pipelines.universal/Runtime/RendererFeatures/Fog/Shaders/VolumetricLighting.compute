@@ -1,0 +1,642 @@
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Color.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/SphericalHarmonics.hlsl"
+#include "Packages/com.unity.render-pipelines.core/ShaderLibrary/Filtering.hlsl"
+#include "Packages/com.unity.render-pipelines.universal/Runtime/RendererFeatures/Fog/Shaders/VolumetricLightingCommon.hlsl"
+
+#pragma only_renderers d3d11 playstation xboxone xboxseries vulkan metal switch switch2
+
+#pragma kernel VolumetricLighting
+
+#pragma multi_compile_local _ DISABLE_TEXTURE2D_X_ARRAY
+#pragma multi_compile_local _ SUPPORT_LOCAL_LIGHTS SUPPORT_LOCAL_LIGHTS_SHADOWS
+#pragma multi_compile _ _LIGHT_FALLOFF_QUADRATIC
+#pragma multi_compile _ _LIGHT_COOKIES
+
+#define PHASE_INTEGRAL_TABLE_SIZE 256
+#define LOCAL_LIGHTS_MAX_OPTICAL_DEPTH 7
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+CBUFFER_START(VolumetricLightingConstants)
+    float4   _DepthEncodingParams;
+    float4   _MainLightDirection;
+    float4   _MainLightColorVolumetric;
+    // x = multiplier on the main light's volumetric shadow (0 skips the shadow lookup), y = 1 - x
+    float4   _MainShadowMultiplier;
+    // x = log depth scale per tap, y = taps per unit of log depth scale, z = 2^x, w = the eye depth where the taps end
+    float4   _ShadowTapParams;
+    float4   _MomentsAtlasToSlice[4]; // per cascade. xy = scale, zw = offset
+    uint     _NumCascades;
+    float4   _LocalLightParams[MAX_VISIBLE_LIGHTS]; // per punctual light. x = intensity multiplier, y = shadow multiplier, z = 1 - y
+    float    _Anisotropy;
+    // Two segments between table entries in xy and zw, each as the integral at its start and its increase to its end
+    float4   _PhaseIntegrals[PHASE_INTEGRAL_TABLE_SIZE / 2];
+    uint     _NumDensitySamples;
+    uint     _DensityVoxelized;
+    float4   _PhaseAmbientSH[7]; // sky ambient probe, phase-convolved and packed for SampleSH9
+    float4   _FogAlbedo;
+    float    _FogDensity;
+    float    _FogAmbientMultiplier;
+    int      _FogDensityMode; // 0 = constant, 1 = height falloff, 2 = 3D texture
+    uint     _FogVoxelized;
+    float    _FogBaseHeight;
+    float2   _FogExponents; // x = 1/H, y = H
+CBUFFER_END
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+TYPED_TEXTURE3D(uint, _DensitySamples);
+TEXTURE3D(_FogDensityTexture);
+RW_TEXTURE3D(float4, _FogColumns);
+TEXTURE2D_ARRAY(_MainShadowMoments);
+SAMPLER(sampler_MainShadowMoments);
+#if defined(SUPPORT_LOCAL_LIGHTS_TAPS)
+StructuredBuffer<uint> _LocalTaps;
+#endif
+
+// ---------------------------------------------------------------------------
+// Global fog
+// ---------------------------------------------------------------------------
+
+// Return the Constant and Height mode fog's mean scattering (rgb) and extinction (a) over a segment, or 0 when the
+// fog is voxelized into the density samples instead
+float4 GlobalFogDensity(float rayDirY, float startHeight, float segmentLength)
+{
+    float extinction = 0;
+    if (_FogVoxelized == 0)
+    {
+        float opticalDepth = _FogDensity * segmentLength;
+        if (_FogDensityMode == VOLUMETRIC_FOG_DENSITY_MODE_HEIGHT)
+            opticalDepth = OpticalDepthHeightFog(_FogDensity, _FogBaseHeight, _FogExponents, rayDirY, startHeight, segmentLength);
+        extinction = opticalDepth * rcp(max(segmentLength, FLT_EPS));
+    }
+    return float4(_FogAlbedo.rgb * extinction, extinction);
+}
+
+// ---------------------------------------------------------------------------
+// Local lights
+// ---------------------------------------------------------------------------
+
+// Return ∫ phase dθ from -π/2 to theta
+float SamplePhaseIntegral(float theta)
+{
+    float x = max(theta + HALF_PI, 0) * ((PHASE_INTEGRAL_TABLE_SIZE - 1) * INV_PI);
+    uint i = min((uint)x, PHASE_INTEGRAL_TABLE_SIZE - 2);
+    float4 segments = _PhaseIntegrals[i >> 1];
+    float2 segment = (i & 1) != 0 ? segments.zw : segments.xy;
+    return segment.x + segment.y * saturate(x - i);
+}
+
+// ---------------------------------------------------------------------------
+// Main kernel
+// ---------------------------------------------------------------------------
+[numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
+void VolumetricLighting(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    uint2 coord = dispatchThreadId.xy;
+    if (coord.x >= (uint)_FogColumnGridSize.x || coord.y >= (uint)_FogColumnGridSize.y)
+        return;
+
+    // Load the column's ray and knot schedule
+    FogColumn column = LoadFogColumn(coord);
+    float3 rayOriginWS = column.rayOriginWS;
+    float3 rayDirWS = column.rayDirWS;
+    float unitPlaneDist = column.unitPlaneDist;
+    float columnWidthPerDist = column.columnWidthPerDist;
+    FogColumnSchedule schedule = column.schedule;
+
+    // Precompute the values that are constant along the ray
+    float3 ambientRadiance = SampleSH9(_PhaseAmbientSH, rayDirWS);
+    float mainLightPhase = CornetteShanksPhaseFunction(_Anisotropy, dot(_MainLightDirection.xyz, rayDirWS));
+    bool sampleMainLight = any(_MainLightColorVolumetric.rgb > 0);
+    bool sampleMainLightShadow = sampleMainLight && _MainShadowMultiplier.x > 0;
+
+#if defined(SUPPORT_LOCAL_LIGHTS_TAPS)
+    uint tapBase = LocalTapColumnBase(groupId.xy, groupThreadId.y * GROUP_SIZE + groupThreadId.x);
+    uint numTappedLights = _NumLocalTaps > 0 ? _LocalTaps[LocalTapWordIndex(0, tapBase)] : 0;
+#endif
+
+    // Initialize the accumulators for traversing knots from near to far
+    float3 radiance = 0;
+    float opticalDepth = 0;
+    float transmittance = 1;
+    float d0 = _CameraNearPlane;
+    float t0 = column.tNear;
+    uint firstSample = 0;
+#if defined(SUPPORT_LOCAL_LIGHTS)
+    uint logSliceLo = ZBinLogSlice(d0, _FogColumnNumKnots, _DepthEncodingParams);
+#endif
+
+    // Track the latest main light shadow tap, which can straddle steps
+    float tapEnd = _CameraNearPlane;
+    float tapVisibility = 1;
+
+    for (uint knot = 1; knot <= schedule.lastKnot; knot++)
+    {
+        // Find the step's far end
+        float d1 = FogKnotDepth(knot, schedule, _DepthDecodingParams);
+        float t1 = d1 * unitPlaneDist;
+#if defined(SUPPORT_LOCAL_LIGHTS)
+        uint logSliceHi = ZBinLogSlice(d1, _FogColumnNumKnots, _DepthEncodingParams);
+#endif
+
+        // Find the step's density samples
+        uint nextFirstSample = _DensityVoxelized != 0 ? FogSamplesBeforeKnot(knot, _FogColumnNumKnots, _NumDensitySamples) : firstSample + 1;
+        uint numSamples = nextFirstSample - firstSample;
+
+        // The light this step scatters toward the camera is
+        //     ∫ T · σs · L · phase dt     ... over the step, from t0 to t1
+        // with T the transmittance from t0, σs the fog's scattering coefficient, L the light arriving and phase the
+        // fraction of it scattered toward the camera. Rather than sampling this product, we split it per light and move
+        // whatever is constant along the ray outside the integral:
+        //     main light:  color · phase · ∫ T · σs · shadow dt     ... parallel rays, so the phase is constant
+        //     ambient:     probe · ∫ T · σs · m dt                  ... the probe already holds the phase
+        // with m the ambient multiplier. Here we compute only the integrals, walking the step in segments where σs, m and
+        // the shadow are constant and integrating T over each one exactly. The factors outside them are applied below.
+        float stepTransmittance = 1;
+        float stepOpticalDepth = 0;
+        float3 scatteringIntegral = 0;
+        float3 ambientScatteringIntegral = 0;
+        float3 shadowedScatteringIntegral = 0;
+        {
+            float rcpNumSamples = rcp((float)numSamples);
+            uint stepSample = 0;
+            float4 sampleDensity;
+            float ambientMultiplier;
+            float sampleEnd;
+            {
+                uint3 texel = uint3(coord, 2 * firstSample);
+                uint2 packedDensity = _DensityVoxelized != 0 ? uint2(_DensitySamples[texel], _DensitySamples[texel + uint3(0, 0, 1)]) : 0;
+                sampleDensity = UnpackFogColumnDensity(packedDensity);
+                ambientMultiplier = _DensityVoxelized != 0 ? UnpackFogColumnAmbientMultiplier(packedDensity) : _FogAmbientMultiplier;
+                sampleEnd = numSamples > 1 ? FogKnotDepth(knot - 1 + rcpNumSamples, schedule, _DepthDecodingParams) : d1;
+            }
+
+            float segmentStart = d0;
+            [loop] while (segmentStart < d1)
+            {
+                float segmentEnd = d1;
+
+                // Advance to the density sample holding the segment's start, for σs and m
+                [loop] while (sampleEnd <= segmentStart && stepSample + 1 < numSamples)
+                {
+                    stepSample++;
+                    sampleEnd = stepSample + 1 < numSamples
+                        ? FogKnotDepth(knot - 1 + (stepSample + 1) * rcpNumSamples, schedule, _DepthDecodingParams) : d1;
+                    uint3 texel = uint3(coord, 2 * (firstSample + stepSample));
+                    uint2 packedDensity = uint2(_DensitySamples[texel], _DensitySamples[texel + uint3(0, 0, 1)]);
+                    sampleDensity = UnpackFogColumnDensity(packedDensity);
+                    ambientMultiplier = UnpackFogColumnAmbientMultiplier(packedDensity);
+                }
+                segmentEnd = min(segmentEnd, sampleEnd);
+
+                // Take the shadow from the tap holding the segment's start
+                float shadow = 1;
+                if (sampleMainLightShadow && segmentStart < _ShadowTapParams.w)
+                {
+                    // Fetch the next tap once the segment reaches the current one's end
+                    if (segmentStart >= tapEnd)
+                    {
+                        float tapStart = tapEnd;
+                        tapEnd = (tapStart - _DepthDecodingParams.z) * _ShadowTapParams.z + _DepthDecodingParams.z;
+                        float tapMiddle = 0.5 * (tapStart + tapEnd) * unitPlaneDist;
+                        float3 positionWS = rayOriginWS + tapMiddle * rayDirWS;
+                        float tapLength = (tapEnd - tapStart) * unitPlaneDist;
+                        float tapWidth = columnWidthPerDist * tapMiddle;
+
+                        // Pick the cascade, and transform the position from world space into the cascade's moment slice
+                        uint numCascades = _NumCascades;
+                        uint cascade = numCascades > 1 ? (uint)ComputeCascadeIndex(positionWS) : 0;
+                        float4x4 worldToShadow = _MainLightWorldToShadow[cascade];
+                        {
+                            float4 atlasToSlice = _MomentsAtlasToSlice[min(cascade, 3)];
+                            worldToShadow[0] = worldToShadow[0] * atlasToSlice.x + worldToShadow[3] * atlasToSlice.z;
+                            worldToShadow[1] = worldToShadow[1] * atlasToSlice.y + worldToShadow[3] * atlasToSlice.w;
+                        }
+                        float3 shadowCoord = mul(worldToShadow, float4(positionWS, 1)).xyz;
+
+                        // Solve the moments filtered over the footprint
+                        float visibility = 1;
+                        if (cascade < numCascades && shadowCoord.z > 0 && shadowCoord.z < 1)
+                        {
+                            // Compute the footprint's UV derivatives along and across the ray
+                            float2 uvDerivAlong;
+                            float2 uvDerivAcross;
+                            {
+                                float3 rayDirShadow = mul((float3x3)worldToShadow, rayDirWS);
+                                float uvPerMeter = length(worldToShadow[0].xyz);
+                                float2 along = rayDirShadow.xy * tapLength;
+                                float alongLength = length(along);
+                                float2 alongDir = alongLength > 1e-7 ? along * rcp(alongLength) : float2(1, 0);
+                                float widthUV = tapWidth * uvPerMeter;
+                                uvDerivAlong = alongDir * (alongLength + widthUV * abs(dot(rayDirWS, _MainLightDirection.xyz)));
+                                uvDerivAcross = float2(-alongDir.y, alongDir.x) * widthUV;
+                            }
+
+                            float4 moments = SAMPLE_TEXTURE2D_ARRAY_GRAD(_MainShadowMoments, sampler_MainShadowMoments, shadowCoord.xy,
+                                cascade, uvDerivAlong, uvDerivAcross);
+                            moments = ShadowMoments_Decode16MSM(moments);
+                            // Use biases tuned for 16-bit moments
+                            const float momentBias = 3e-5;
+                            const float lightLeakBias = 0.0;
+                        #if UNITY_REVERSED_Z
+                            float depth = 1 - shadowCoord.z;
+                        #else
+                            float depth = shadowCoord.z;
+                        #endif
+                            float3 z;
+                            float4 b;
+                            ShadowMoments_SolveMSM(moments, depth, momentBias, z, b);
+                            visibility = ShadowMoments_SolveDelta3MSM(z, b.xy, lightLeakBias);
+                        }
+
+                        // Apply the shadow strength and distance fade, then the volumetric multiplier as lerp(1, visibility, x)
+                        visibility = lerp(1, visibility, _MainLightShadowParams.x);
+                        float distanceSq = dot(positionWS - _CameraPositionWS.xyz, positionWS - _CameraPositionWS.xyz);
+                        visibility = lerp(visibility, 1, saturate(distanceSq * _MainLightShadowParams.z + _MainLightShadowParams.w));
+                        tapVisibility = visibility * _MainShadowMultiplier.x + _MainShadowMultiplier.y;
+                    }
+                    segmentEnd = min(segmentEnd, tapEnd);
+                    shadow = tapVisibility;
+                }
+
+                // Integrate T over the segment, exactly for its constant extinction
+                float4 density;
+                float segmentOpticalDepth;
+                float segmentTransmittance;
+                float segmentTransmittanceIntegral;
+                {
+                    float segmentLength = (segmentEnd - segmentStart) * unitPlaneDist;
+                    density = sampleDensity + GlobalFogDensity(rayDirWS.y, rayOriginWS.y + segmentStart * unitPlaneDist * rayDirWS.y, segmentLength);
+                    segmentOpticalDepth = density.a * segmentLength;
+                    segmentTransmittance = exp(-segmentOpticalDepth);
+                    float integralFromSegmentStart = segmentOpticalDepth < 0.01
+                        ? segmentLength * (1 - segmentOpticalDepth * (0.5 - segmentOpticalDepth * (1.0 / 6.0)))
+                        : (1 - segmentTransmittance) * rcp(density.a);
+                    segmentTransmittanceIntegral = stepTransmittance * integralFromSegmentStart;
+                }
+
+                // Multiply ∫ T dt by σs, m and the shadow, which are constant over the segment
+                float3 segmentScatteringIntegral = density.rgb * segmentTransmittanceIntegral;
+                scatteringIntegral += segmentScatteringIntegral;
+                ambientScatteringIntegral += segmentScatteringIntegral * ambientMultiplier;
+                shadowedScatteringIntegral += segmentScatteringIntegral * shadow;
+
+                stepOpticalDepth += segmentOpticalDepth;
+                stepTransmittance *= segmentTransmittance;
+                segmentStart = segmentEnd;
+            }
+        }
+
+        // Turn the integrals into the step's radiance
+        float3 stepRadiance = ambientRadiance * ambientScatteringIntegral;
+        if (sampleMainLight)
+            stepRadiance += mainLightPhase * _MainLightColorVolumetric.rgb * shadowedScatteringIntegral;
+
+#if defined(SUPPORT_LOCAL_LIGHTS)
+        // Add the local lights. Use the step's mean extinction for each light's transmittance from t0. The density's
+        // variation within the step is left to the light's mean σs.
+        float meanExtinction = stepOpticalDepth * rcp(t1 - t0);
+
+        // Iterate the lights in the step's z-bins. Leave the range empty when the step scatters nothing, and past the
+        // optical depth limit, where the fog in front hides them.
+        SliceClusterIterator it = (SliceClusterIterator)0;
+        {
+            it.tileWordsOffset = column.tileWordsOffset;
+            it.logSliceLo = logSliceLo;
+            it.logSliceHi = logSliceHi;
+            uint minIndex = 0xFFFF;
+            uint maxIndex = 0;
+            bool lightsContribute = any(scatteringIntegral > 0) && opticalDepth < LOCAL_LIGHTS_MAX_OPTICAL_DEPTH;
+            for (uint logSlice = logSliceLo; logSlice <= logSliceHi && lightsContribute; logSlice++)
+            {
+                uint header = _SliceZBins[logSlice * (1 + URP_FP_WORDS_PER_TILE)];
+                minIndex = min(minIndex, header & 0xFFFF);
+                maxIndex = max(maxIndex, header >> 16);
+            }
+            it.entityIndexNextMax = minIndex | (maxIndex << 16);
+        }
+
+#if defined(SUPPORT_LOCAL_LIGHTS_TAPS)
+        // Track the tapped light being walked. Lights arrive in index order, the same order the column's tapped
+        // lights are stored in.
+        uint tapSlot = 0;
+#endif
+        uint lightIndex;
+        [loop] while (SliceClusterNext(it, lightIndex))
+        {
+            // The light this light scatters toward the camera over the step is
+            //     color · ∫ T · σs · falloff · phase · spot · shadow dt
+            // with falloff its distance attenuation and spot its cone attenuation. Unlike the main light, every
+            // factor varies along the ray. Rather than sampling the product, we integrate each factor on its own
+            // and multiply the results, which holds as long as the factors don't vary together much:
+            //     color · ∫ falloff dt · mean phase · mean spot · σs · mean shadow · T(tMid)
+            // ∫ falloff dt is exact. σs is taken where the ray is nearest the light, since that's where most of the
+            // light comes from, the shadow is averaged weighted by the falloff, and T is taken at tMid, the middle
+            // of the angle the step spans.
+            //
+            // phase and spot depend on the angle θ seen from the light, so their means are taken over θ:
+            //
+            //                 light
+            //                   ●
+            //                   |\
+            //                   |θ\
+            //                 D |  \ d
+            //                   |   \
+            // ray --------------+----*------------>
+            //               tClosest t
+            //
+            // The step within the light's range and the spot's outer cone spans [θ₀, θ₃]. A table gives ∫ phase dθ
+            // between any two angles, and the spot is averaged over two Gauss-Legendre nodes.
+
+            // Skip disabled lights, and directional lights, which have position.w == 0
+            lightIndex += URP_FP_DIRECTIONAL_LIGHTS_COUNT;
+            float intensity = _LocalLightParams[lightIndex].x;
+            if (intensity <= 0)
+                continue;
+            float4 lightPositionWS = _AdditionalLightsPosition[lightIndex];
+            if (lightPositionWS.w < 0.5)
+                continue;
+
+            // Read the attenuation, packed as (1/range^2, fade, 1/(cosInner - cosOuter),
+            // -cosOuter/(cosInner - cosOuter)), with (0, 1) in zw for point lights
+            float4 atten = _AdditionalLightsAttenuation[lightIndex];
+            bool isSpot = atten.z > 0;
+
+            // Compute tClosest and D², softening the light to a sphere
+            float3 toLight;
+            float tClosest;
+            float DSq;
+            LightRayPerpendicular(column, lightPositionWS.xyz, toLight, tClosest, DSq);
+
+            // Clip [t0, t1] to the light's range
+            float tEntry = t0;
+            float tExit = t1;
+            {
+                float halfChordSq = rcp(atten.x) - DSq;
+                if (halfChordSq <= 0)
+                    continue;
+                float halfChord = sqrt(halfChordSq);
+                tEntry = max(tEntry, tClosest - halfChord);
+                tExit = min(tExit, tClosest + halfChord);
+                if (tEntry >= tExit)
+                    continue;
+            }
+
+            // Compute tan θ₀, tan θ₃ and θ₃ - θ₀
+            float rcpD = rsqrt(DSq);
+            float D = DSq * rcpD;
+            float tanTheta0 = (tEntry - tClosest) * rcpD;
+            float tanTheta3 = (tExit - tClosest) * rcpD;
+            float subtendedAngle;
+            {
+                // tan(a - b) = (tan a - tan b) / (1 + tan a · tan b), whose denominator turns negative past 90 degrees
+                float tanDenom = 1 + tanTheta0 * tanTheta3;
+                subtendedAngle = FastATanPos((tanTheta3 - tanTheta0) * rcp(abs(tanDenom)));
+                subtendedAngle = tanDenom < 0 ? PI - subtendedAngle : subtendedAngle;
+            }
+
+            // Compute θ₀. For spot lights, also clip [θ₀, θ₃] to the outer cone and compute the mean spot over it.
+            float theta0 = FastATan(tanTheta0);
+            float meanSpot = 1;
+            if (isSpot)
+            {
+                float axisInPlane;
+                float axisTheta;
+                SpotAxisInRayPlane(column, -_AdditionalLightsSpotDir[lightIndex].xyz, toLight, tClosest, rcpD, axisInPlane, axisTheta);
+
+                // Compute half the column's angular width seen from the light, at the segment's point nearest the
+                // light, with small-angle sine and cosine. The spot attenuation is filtered over this width, so the
+                // outer cone widens by it.
+                float sinHalfColumnAngle;
+                float cosHalfColumnAngle;
+                {
+                    float tNearest = clamp(tClosest, tEntry, tExit);
+                    float nearestOffset = tNearest - tClosest;
+                    sinHalfColumnAngle = min(0.5 * columnWidthPerDist * tNearest * rsqrt(DSq + nearestOffset * nearestOffset), 1);
+                    cosHalfColumnAngle = 1 - 0.5 * sinHalfColumnAngle * sinHalfColumnAngle;
+                }
+
+                // Clip the segment to the widened outer cone, updating tEntry, tExit, their tangents and subtendedAngle
+                {
+                    // Floor the cosine to keep the widened cone under 90 degrees, so that θ crosses it in one interval
+                    float cosOuter = -atten.w * rcp(atten.z);
+                    float sinOuter = sqrt(saturate(1 - cosOuter * cosOuter));
+                    float cosOuterWide = max(cosOuter * cosHalfColumnAngle - sinOuter * sinHalfColumnAngle, 0.01);
+
+                    // Skip the light when even the direction closest to the axis is outside the cone
+                    if (cosOuterWide >= axisInPlane)
+                        continue;
+
+                    float outerHalfWidth = FastACosPos(cosOuterWide * rcp(axisInPlane));
+                    float thetaEntry = theta0;
+                    float thetaExit = thetaEntry + subtendedAngle;
+                    theta0 = max(thetaEntry, axisTheta - outerHalfWidth);
+                    float theta3 = min(thetaExit, axisTheta + outerHalfWidth);
+                    if (theta0 >= theta3)
+                        continue;
+                    if (theta0 > thetaEntry)
+                    {
+                        tanTheta0 = tan(theta0);
+                        tEntry = tClosest + tanTheta0 * D;
+                    }
+                    if (theta3 < thetaExit)
+                    {
+                        tanTheta3 = tan(theta3);
+                        tExit = tClosest + tanTheta3 * D;
+                    }
+                    subtendedAngle = theta3 - theta0;
+                }
+
+                // Average the spot attenuation over the two Gauss-Legendre nodes of [θ₀, θ₃], at each box-filtered
+                // over the column's angular width
+                {
+                    float2 cosToAxis = axisInPlane * cos(theta0 + float2(0.21132487, 0.78867513) * subtendedAngle - axisTheta);
+                    float2 sinToAxis = sqrt(saturate(1 - cosToAxis * cosToAxis));
+                    // Offset the angle to the axis by minus and plus the half column angle, clamped to [0, pi]
+                    float2 cosNear = cosToAxis * cosHalfColumnAngle + sinToAxis * sinHalfColumnAngle;
+                    float2 cosFar = cosToAxis * cosHalfColumnAngle - sinToAxis * sinHalfColumnAngle;
+                    cosNear = lerp(cosNear, 1, step(cosHalfColumnAngle, cosToAxis));
+                    cosFar = lerp(cosFar, -1, step(cosToAxis, -cosHalfColumnAngle));
+                    float2 uNear = cosNear * atten.z + atten.w;
+                    float2 uFar = cosFar * atten.z + atten.w;
+                    float2 u = 0.5 * (uNear + uFar);
+                    float2 halfWidth = max(0.5 * (uNear - uFar), 1e-4);
+                    float2 lo = u - halfWidth;
+                    float2 hi = u + halfWidth;
+                    float2 antiderivativeLo = saturate(lo) * saturate(lo) * saturate(lo) * (1.0 / 3.0) + max(lo - 1, 0);
+                    float2 antiderivativeHi = saturate(hi) * saturate(hi) * saturate(hi) * (1.0 / 3.0) + max(hi - 1, 0);
+                    float2 spot = (antiderivativeHi - antiderivativeLo) * rcp(2 * halfWidth);
+                    meanSpot = 0.5 * (spot.x + spot.y);
+                }
+            }
+
+            // Compute tan((θ₀ + θ₃) / 2) and its offset along the ray from tClosest
+            float tanMid;
+            float midpointOffset;
+            {
+                // The tangent of a mean angle is (sin + sin) / (cos + cos)
+                float cos0 = rsqrt(1 + tanTheta0 * tanTheta0);
+                float cos3 = rsqrt(1 + tanTheta3 * tanTheta3);
+                tanMid = (tanTheta0 * cos0 + tanTheta3 * cos3) * rcp(cos0 + cos3);
+                midpointOffset = tanMid * D;
+            }
+
+            // Compute ∫ falloff dt, with the distance attenuation evaluated at the softened distance
+            float falloffIntegral;
+            {
+            #if defined(_LIGHT_FALLOFF_QUADRATIC)
+                // 1 / (1 + 25 k d^2) = softeningSq / (Dq^2 + (t - tClosest)^2), with Dq^2 = D^2 + softeningSq,
+                // integrates exactly to softeningSq * (the angle the segment subtends at distance Dq) / Dq.
+                // Only the range fade is taken at the midpoint.
+                float softeningSq = 0.04 * rcp(atten.x);
+                float rcpDq = rsqrt(DSq + softeningSq);
+                float angleQ;
+                {
+                    float tanEntry = (tEntry - tClosest) * rcpDq;
+                    float tanExit = (tExit - tClosest) * rcpDq;
+                    float tanDenom = 1 + tanEntry * tanExit;
+                    angleQ = FastATanPos((tanExit - tanEntry) * rcp(abs(tanDenom)));
+                    angleQ = tanDenom < 0 ? PI - angleQ : angleQ;
+                }
+                float rangeFade = saturate((1 - (DSq + midpointOffset * midpointOffset) * atten.x) * atten.y);
+                falloffIntegral = softeningSq * rangeFade * angleQ * rcpDq;
+            #else
+                // With k = 1 / range^2, (1 - (k d^2)^2)^2 / d^2 = 1 / d^2 - 2 k^2 d^2 + k^4 d^6. The first term integrates
+                // to (θ₃ - θ₀) / D. The rest is a polynomial in x = (t - tClosest) * sqrt(k), with an exact antiderivative.
+                float sqrtK = sqrt(atten.x);
+                float delta = DSq * atten.x;
+                float2 x = (float2(tEntry, tExit) - tClosest) * sqrtK;
+                float2 xSq = x * x;
+                float2 poly = x * (delta * (delta * delta - 2) + xSq * (delta * delta - 2.0 / 3.0 + xSq * (0.6 * delta + xSq * (1.0 / 7.0))));
+                falloffIntegral = max(subtendedAngle * rcpD + sqrtK * (poly.y - poly.x), 0);
+            #endif
+            }
+
+            // Compute the mean phase over [θ₀, θ₃]
+            float meanPhase;
+            if (subtendedAngle > 0.025)
+            {
+                meanPhase = max(SamplePhaseIntegral(theta0 + subtendedAngle) - SamplePhaseIntegral(theta0), 0) * rcp(subtendedAngle);
+            }
+            else
+            {
+                // Handle segments narrower than about two table entries, which the table can't resolve and across which
+                // the phase barely varies. Evaluate the phase at the angular midpoint, where cos(scattering angle) = -sin θ.
+                meanPhase = CornetteShanksPhaseFunction(_Anisotropy, -tanMid * rsqrt(1 + tanMid * tanMid));
+            }
+
+            // Average the shadow times the cookie over [θ₀, θ₃], from the column's taps
+            float3 meanShadowCookie = 1;
+#if defined(SUPPORT_LOCAL_LIGHTS_TAPS)
+            {
+                // Find the light's slot among the column's tapped lights
+                [loop] while (tapSlot < numTappedLights && (_LocalTaps[LocalTapWordIndex(1 + 2 * tapSlot, tapBase)] & 0xFF) < lightIndex)
+                {
+                    tapSlot++;
+                }
+                if (tapSlot < numTappedLights)
+                {
+                    uint slot = _LocalTaps[LocalTapWordIndex(1 + 2 * tapSlot, tapBase)];
+                    // Skip a light with no taps, which did not fit the column's words
+                    if ((slot & 0xFF) == lightIndex && ((slot >> 14) & 0x3F) != 0)
+                    {
+                        // Weight each tap by the angle of it the step covers, which is the falloff since
+                        // dθ = D dt / d², times the phase at the tap. Unweighted, a coarse step spanning a wide angle
+                        // would count a dim or back scattering part of the cookie as much as a bright one, and
+                        // disagree with a neighbouring column's fine steps. Use the nearest tap for a step past the taps.
+                        uint tapsWord = _LocalTaps[LocalTapWordIndex(2 + 2 * tapSlot, tapBase)];
+                        uint firstTap = LOCAL_TAP_FIRST_WORD + ((slot >> 8) & 0x3F);
+                        float numTaps = (float)((slot >> 14) & 0x3F);
+                        float2 tapPosition = clamp((float2(theta0, theta0 + subtendedAngle) - f16tof32(tapsWord & 0xFFFF)) * rcp(f16tof32(tapsWord >> 16)), 0, numTaps - 1e-3);
+                        uint tapLo = (uint)tapPosition.x;
+                        uint tapHi = (uint)tapPosition.y;
+                        float3 tapSum = 0;
+                        float weightSum = 0;
+                        [loop] for (uint tap = tapLo; tap <= tapHi; tap++)
+                        {
+                            uint tapWord = _LocalTaps[LocalTapWordIndex(firstTap + tap, tapBase)];
+                            // Floor the overlap so a step too narrow for rounding to resolve still counts its one tap
+                            float overlap = max(min(tapPosition.y, (float)(tap + 1)) - max(tapPosition.x, (float)tap), 1e-4);
+                            float weight = overlap * UnpackLocalTapWeight(tapWord >> 24);
+                            tapSum += float3((tapWord >> 16) & 0xFF, (tapWord >> 8) & 0xFF, tapWord & 0xFF) * weight;
+                            weightSum += weight;
+                        }
+                        meanShadowCookie = tapSum * rcp(weightSum * 255.0);
+                    }
+                }
+            }
+#endif
+
+            // Take σs where the ray is nearest the light
+            float3 scattering = GlobalFogDensity(rayDirWS.y, rayOriginWS.y + tEntry * rayDirWS.y, tExit - tEntry).rgb;
+            if (_DensityVoxelized != 0)
+            {
+                uint stepSample = 0;
+                if (numSamples > 1)
+                {
+                    float nearestDepth = clamp(tClosest, tEntry, tExit) * rcp(unitPlaneDist);
+                    float knotPosition = FogKnotPosition(saturate(EncodeLogarithmicDepthGeneralized(nearestDepth, _DepthEncodingParams)), schedule);
+                    stepSample = (uint)clamp((knotPosition - (knot - 1)) * numSamples, 0, numSamples - 1);
+                }
+                uint3 texel = uint3(coord, 2 * (firstSample + stepSample));
+                scattering += UnpackFogColumnDensity(uint2(_DensitySamples[texel], _DensitySamples[texel + uint3(0, 0, 1)])).rgb;
+            }
+
+            // Multiply the factors
+            {
+                float midTransmittance = TransmittanceFromOpticalDepth(meanExtinction * (tClosest + midpointOffset - t0));
+                float3 lightColor = _AdditionalLightsColor[lightIndex].rgb * intensity;
+                stepRadiance += (midTransmittance * falloffIntegral * meanPhase * meanSpot) * scattering * meanShadowCookie * lightColor;
+            }
+        }
+#endif // defined(SUPPORT_LOCAL_LIGHTS)
+
+        // Apply the transmittance from the camera to the step, the only factor the terms don't already hold
+        radiance += transmittance * stepRadiance;
+
+        // Accumulate the step and store its knot, in perceptual space for filtering
+        opticalDepth += stepOpticalDepth;
+        transmittance *= stepTransmittance;
+        _FogColumns[uint3(coord, knot - 1)] = max(0, LinearizeRGBD(float4(radiance, opticalDepth)));
+
+        // Advance to the next step
+        d0 = d1;
+        t0 = t1;
+#if defined(SUPPORT_LOCAL_LIGHTS)
+        logSliceLo = logSliceHi;
+#endif
+        firstSample = nextFirstSample;
+    }
+
+    // Store the fog from the last step's end to infinity in the last knot
+    if (schedule.endsAtInfinity)
+    {
+        // This is far-away fog, beyond any shadows. So the light L is constant along the rest of the
+        // ray. With σ the extinction and T(t) transmittance from t0 to t, the ray from t0 to infinity scatters
+        // albedo · L · ∫ σ(t) T(t) dt. That integral is 1 - T(∞).
+
+        // Cap the tail's optical depth at a value that stands in for infinity: exp(-64) is fully opaque, and 64 is
+        // well within half-float range
+        const float MAX_OPTICAL_DEPTH = 64.0;
+        float tailOpticalDepth = _FogDensity > 0 ? MAX_OPTICAL_DEPTH : 0.0;
+        if (_FogDensityMode != VOLUMETRIC_FOG_DENSITY_MODE_CONSTANT)
+        {
+            float endHeight = rayOriginWS.y + t0 * rayDirWS.y;
+            tailOpticalDepth = OpticalDepthHeightFog(_FogDensity, _FogBaseHeight, _FogExponents, rayDirWS.y, endHeight);
+            // Scale by the density texture's mean, read from its top mip
+            if (_FogDensityMode == VOLUMETRIC_FOG_DENSITY_MODE_TEXTURE)
+                tailOpticalDepth *= SAMPLE_TEXTURE3D_LOD(_FogDensityTexture, sampler_TrilinearRepeat, float3(0.5, 0.5, 0.5), 16).r;
+            tailOpticalDepth = min(tailOpticalDepth, MAX_OPTICAL_DEPTH);
+        }
+
+        // Accumulate the tail and store the last knot
+        float3 tailLight = ambientRadiance * _FogAmbientMultiplier + mainLightPhase * _MainLightColorVolumetric.rgb;
+        float tailOpacity = 1 - TransmittanceFromOpticalDepth(tailOpticalDepth);
+        radiance += transmittance * _FogAlbedo.rgb * tailLight * tailOpacity;
+        opticalDepth += tailOpticalDepth;
+        _FogColumns[uint3(coord, _FogColumnNumKnots - 1)] = max(0, LinearizeRGBD(float4(radiance, opticalDepth)));
+    }
+}

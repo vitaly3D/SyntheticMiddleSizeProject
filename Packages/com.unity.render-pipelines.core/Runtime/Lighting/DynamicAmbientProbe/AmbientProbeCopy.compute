@@ -1,0 +1,13 @@
+#pragma kernel CopyPackedProbe
+
+#include "AmbientProbeConvolution.hlsl"
+
+Texture2D<float4> _PackedTexture;
+RWStructuredBuffer<float4> _PackedProbe;
+
+// Row 0 (intensity applied) lands in [0, 7), row 1 in [7, 14), the layout DynamicAmbientProbe's buffers use.
+[numthreads(AMBIENT_PROBE_PACKED_FLOAT4_COUNT, 2, 1)]
+void CopyPackedProbe(uint3 id : SV_DispatchThreadID)
+{
+    _PackedProbe[id.y * kAmbientProbePackedFloat4Count + id.x] = _PackedTexture.Load(int3(id.xy, 0));
+}

@@ -1,0 +1,163 @@
+#pragma use_dxc dx12
+#pragma only_renderers d3d11 vulkan metal glcore
+
+#pragma multi_compile _ LIGHT_SAMPLING_UNIFORM LIGHT_SAMPLING_RIS LIGHT_SAMPLING_ROUND_ROBIN
+#pragma multi_compile _ EMISSIVE_SAMPLING_LIGHT EMISSIVE_SAMPLING_BRDF EMISSIVE_SAMPLING_MIS
+#pragma multi_compile _ TERRAIN_RAY_MARCHING_ENABLED
+#pragma multi_compile _ TRANSMISSION_ENABLED
+#pragma kernel IntegrateIndirectRadianceCompute IntegrateIndirectRadiance=IntegrateIndirectRadianceCompute UNIFIED_RT_BACKEND_COMPUTE
+#pragma kernel IntegrateIndirectRadianceHardware IntegrateIndirectRadiance=IntegrateIndirectRadianceHardware UNIFIED_RT_BACKEND_HARDWARE
+#pragma require inlineraytracing : UNIFIED_RT_BACKEND_HARDWARE
+
+#define UNIFIED_RT_GROUP_SIZE_X 128
+#define UNIFIED_RT_GROUP_SIZE_Y 1
+#define UNIFIED_RT_LDS_STACK_SIZE 16
+
+#include "PathTracing.hlsl"
+#include "SphericalHarmonicsUtils.hlsl"
+
+StructuredBuffer<float3> g_Positions;
+RWStructuredBuffer<float> g_RadianceShl2;
+RWStructuredBuffer<uint> g_NextSampleIndex;
+uint g_PositionsOffset;
+uint g_SampleOffset;
+uint g_SampleCount;
+uint g_ExpandedSampleCount;
+
+struct ProbePathState
+{
+    PathIterator pathIter;
+    PathTracingSampler rngState;
+    float3 uniformSphereDir;
+    uint outProbeIdx;
+    int bounceIndex;
+    int transparencyBounce;
+};
+
+void StartProbePath(uint sampleIdx, inout ProbePathState state)
+{
+    const uint inProbeIdx = sampleIdx / g_SampleCount + g_PositionsOffset;
+    const uint inProbeSampleIdx = sampleIdx % g_SampleCount;
+
+    state.outProbeIdx = sampleIdx;
+    state.bounceIndex = 0;
+    state.transparencyBounce = 0;
+    state.rngState.Init(inProbeIdx, g_SampleOffset + inProbeSampleIdx);
+
+    // TODO(pema.malling): This works but that is sort of by accident. Avoid coupling to AA (which is unrelated to probe integration). https://jira.unity3d.com/browse/LIGHT-1687
+    state.uniformSphereDir = MapSquareToSphere(state.rngState.GetSample2D(RAND_DIM_AA));
+
+    UnifiedRT::Ray ray;
+    ray.origin = g_Positions[inProbeIdx];
+    ray.direction = state.uniformSphereDir;
+    ray.tMin = 0;
+    ray.tMax = K_T_MAX;
+    InitPathIterator(state.pathIter, ray);
+}
+
+bool ContinueProbePath(inout ProbePathState state, uint threadIndex, uint groupThreadIndex, UnifiedRT::RayTracingAccelStruct accelStruct)
+{
+    // The first path segment is special for the indirect pass - we should not add radiance from the
+    // environment or emission, as these are already explicitly sampled in the direct pass.
+    bool isFirstPathSegment = state.bounceIndex == 0;
+
+    uint pathRayMask = RayMask(isFirstPathSegment);
+    uint shadowRayMask = ShadowRayMask();
+
+    uint traceResult = TraceBounceRay(state.pathIter, pathRayMask, threadIndex, groupThreadIndex, accelStruct, state.rngState);
+
+    if (traceResult == TRACE_HIT)
+    {
+        if (!isFirstPathSegment)
+            AddEmissionRadiance(state.pathIter, accelStruct, g_AccelStructInstanceList, false);
+
+        // Check if we should do NEE, respecting the max bounce count
+        if (state.bounceIndex < g_BounceCount)
+            AddRadianceFromDirectIllumination(state.pathIter, shadowRayMask, threadIndex, groupThreadIndex, accelStruct, g_AccelStructInstanceList, state.rngState, false);
+    }
+
+    if (traceResult == TRACE_MISS)
+    {
+        if (!isFirstPathSegment)
+            AddEnvironmentRadiance(state.pathIter, false);
+        return false;
+    }
+
+    if (traceResult == TRACE_TRANSMISSION)
+    {
+        state.transparencyBounce++;
+        state.pathIter.ray.origin = state.pathIter.hitGeo.NextTransmissionRayOrigin();
+        state.pathIter.throughput *= state.pathIter.material.transmission;
+        state.rngState.NextBounce();
+        return state.transparencyBounce < MAX_TRANSMISSION_BOUNCES;
+    }
+
+    if (!Scatter(state.pathIter, state.rngState))
+        return false;
+
+    if (state.bounceIndex >= RUSSIAN_ROULETTE_MIN_BOUNCES)
+    {
+        float p = max(state.pathIter.throughput.x, max(state.pathIter.throughput.y, state.pathIter.throughput.z));
+        if (state.rngState.GetSample1D(RAND_DIM_RUSSIAN_ROULETTE) > p)
+            return false;
+        else
+            state.pathIter.throughput /= p;
+    }
+
+    state.rngState.NextBounce();
+    state.bounceIndex++;
+    return state.bounceIndex <= g_BounceCount;
+}
+
+void StoreProbeSample(ProbePathState state)
+{
+    // Local array to accumulate radiance into, using SoA layout.
+    float3 accumulatedRadianceSH[SH_COEFFICIENTS_PER_CHANNEL];
+    for (int i = 0; i < SH_COEFFICIENTS_PER_CHANNEL; ++i)
+        accumulatedRadianceSH[i] = 0.0f;
+    AccumulateRadianceIntoSH(accumulatedRadianceSH, state.pathIter.radianceSample, state.uniformSphereDir);
+
+    const float reciprocalSampleCount = 1.0f / (float) g_SampleCount;
+    const float reciprocalUniformSphereDensity = 4.0f * PI;
+    const float monteCarloNormalization = reciprocalSampleCount * reciprocalUniformSphereDensity;
+    for (uint channel = 0; channel < SH_COLOR_CHANNELS; ++channel)
+    {
+        for (uint i = 0; i < SH_COEFFICIENTS_PER_CHANNEL; ++i)
+        {
+            g_RadianceShl2[SHIndex(state.outProbeIdx, channel, i)] = accumulatedRadianceSH[i][channel] * monteCarloNormalization;
+        }
+    }
+}
+
+uint g_DispatchThreadCount;
+
+[numthreads(UNIFIED_RT_GROUP_SIZE_X, 1, 1)]
+void IntegrateIndirectRadiance(uint threadIndex : SV_DispatchThreadID, uint groupThreadIndex : SV_GroupIndex)
+{
+    if (threadIndex >= g_DispatchThreadCount)
+        return;
+
+    UnifiedRT::RayTracingAccelStruct accelStruct = UNIFIED_RT_GET_ACCEL_STRUCT(g_SceneAccelStruct);
+
+    ProbePathState state = (ProbePathState)0;
+    bool active = false;
+    while (true)
+    {
+        if (!active)
+        {
+            uint sampleIdx;
+            InterlockedAdd(g_NextSampleIndex[0], 1, sampleIdx);
+            if (sampleIdx >= g_ExpandedSampleCount)
+                break;
+
+            StartProbePath(sampleIdx, state);
+            active = true;
+        }
+
+        if (!ContinueProbePath(state, threadIndex, groupThreadIndex, accelStruct))
+        {
+            StoreProbeSample(state);
+            active = false;
+        }
+    }
+}

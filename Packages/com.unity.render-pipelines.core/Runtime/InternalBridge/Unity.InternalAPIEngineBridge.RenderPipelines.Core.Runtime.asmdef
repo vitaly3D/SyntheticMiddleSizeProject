@@ -1,0 +1,25 @@
+{
+    "name": "Unity.InternalAPIEngineBridge.RenderPipelines.Core.Runtime",
+    "rootNamespace": "",
+    "references": [],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [
+        {
+            "name": "com.unity.modules.uielements",
+            "expression": "1.0.0",
+            "define": "ENABLE_UIELEMENTS_MODULE"
+        },
+        {
+            "name": "com.unity.modules.ui",
+            "expression": "1.0.0",
+            "define": "ENABLE_UI_MODULE"
+        }
+    ],
+    "noEngineReferences": false
+}

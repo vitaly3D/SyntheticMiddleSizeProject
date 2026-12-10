@@ -1,0 +1,8 @@
+{
+	"name": "com.unity.multiplayer.center",
+	"displayName":"Multiplayer Center",
+	"version": "3.0.0",
+	"description": "The Multiplayer Center is part of the Unity Editor. This package contains no code and exists only so that projects and packages declaring a dependency on com.unity.multiplayer.center keep resolving.",
+	"dependencies": {
+    }
+}
